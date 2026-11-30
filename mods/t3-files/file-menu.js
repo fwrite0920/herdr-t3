@@ -12,20 +12,27 @@ const findNode = (node, id) => (node?.id === id ? node : (node?.children ?? []).
 export const MENU_W = 220, MENU_ROW = 28;
 
 /**
- * The items, in order, for a row on `page` ("files" or "review"): a folder (`dir`) has none that open it; `remote`, on another
- * machine, none that run here; `agent` is the space's agent to mention, if any. Mark reviewed or unreviewed (`reviewed`)
- * is Review's own. Each is `{ id, label, icon }`; the page runs it.
+ * Herdr's machine list gives a machine's name, not what runs on it. A WSL machine is the one the user named so (`hc machine
+ * ls` names it "wsl"), and only it can spell a Linux path for Windows; any other remote keeps its own.
  */
-/** @param {{ page: string, dir?: boolean, remote?: boolean, platform?: string, agent?: any, reviewed?: boolean }} row */
-export function fileMenuItems({ page, dir = false, remote = false, platform, agent = null, reviewed = false }) {
+export const wslMachine = (machine) => Boolean(machine) && /wsl/i.test(machine);
+
+/**
+ * The items, in order, for a row on `page` ("files" or "review"): a folder (`dir`) has none that open it; `remote`, on another
+ * machine, none that run here; `wsl`, a WSL machine, can spell its paths for Windows. `agent` is the space's agent to mention,
+ * if any. Mark reviewed or unreviewed (`reviewed`) is Review's own. Each is `{ id, label, icon }`; the page runs it.
+ */
+/** @param {{ page: string, dir?: boolean, remote?: boolean, platform?: string, wsl?: boolean, agent?: any, reviewed?: boolean }} row */
+export function fileMenuItems({ page, dir = false, remote = false, platform, wsl = false, agent = null, reviewed = false }) {
   const mac = platform === "macos", win = platform === "windows";
   return [
     { id: "copy-path", label: "Copy path", icon: "copy" },
     { id: "copy-relative", label: "Copy relative path", icon: "copy" },
+    win && wsl && { id: "copy-windows-path", label: "Copy Windows path", icon: "copy" },
     page === "files" && dir && { id: "cd-terminal", label: "cd in terminal", icon: "terminal" },
     agent && { id: "mention", label: "Mention in agent", icon: "at-sign" },
-    !remote && (mac || win) && { id: "reveal", label: mac ? "Reveal in Finder" : "Reveal in File Explorer", icon: "folder-open" },
-    !remote && !dir && { id: "open", label: "Open in default app", icon: "external-link" },
+    ((!remote && (mac || win)) || (win && wsl)) && { id: "reveal", label: mac ? "Reveal in Finder" : "Reveal in File Explorer", icon: "folder-open" },
+    (!remote || (win && wsl)) && !dir && { id: "open", label: "Open in default app", icon: "external-link" },
     page === "review" && { id: reviewed ? "unreview" : "review", label: reviewed ? "Mark unreviewed" : "Mark reviewed", icon: "square-check" },
   ].filter(Boolean);
 }
@@ -46,10 +53,32 @@ export function agentFor(spaceId) {
   return pane ? { address: pane.terminal, program: pane.program ?? { name: "terminal" } } : null;
 }
 
-/** What the items both pages have do: `abs` the row's path, `rel` its path from the space's folder. False for another item. */
-export function runCommon(id, { abs, rel, agent, platform }, cx) {
+// Runs `then` with `abs` as Windows spells it on `machine`, asked of the machine's own `wslpath` (which knows its distro,
+// unlike its name). One that can't map it says so: an SSH Linux host, or a WSL without wslpath.
+function mapped(abs, machine, cx, then) {
+  cx.spawn(async (cx) => {
+    const r = await exec("wslpath", ["-w", abs], { on: machine }).catch(() => null);
+    const path = r?.code === 0 ? String(r.stdout ?? "").trim() : "";
+    // `\\wsl.localhost\...` for the distro's own files, `C:\...` for `/mnt/c`.
+    if (/^(?:[A-Za-z]:\\|\\\\)/.test(path)) then(path, cx);
+    else notify({ title: "No Windows path", body: `${machine} can't map this path for Windows`, level: "warning" });
+  });
+}
+
+/** Copies `abs` on a WSL machine as a path Windows opens with. */
+export function copyWindowsPath(abs, machine, cx) {
+  mapped(abs, machine, cx, (path, cx) => {
+    cx.write_to_clipboard(path);
+    notify({ title: "Copied Windows path", body: path, level: "info" });
+  });
+}
+
+/** What the items both pages have do: `abs` the row's path, `rel` its path from the space's folder; `machine`, for a WSL
+ *  one, is where `wslpath` is asked. False for another item. */
+export function runCommon(id, { abs, rel, agent, platform, machine = null }, cx) {
   if (id === "copy-path") cx.write_to_clipboard(abs);
   else if (id === "copy-relative") cx.write_to_clipboard(rel);
+  else if (id === "copy-windows-path") copyWindowsPath(abs, machine, cx);
   else if (id === "cd-terminal") {
     const f = focused(), ps = panes(), sp = spaces().find((s) => s.active);
     const activeTab = sp?.tabs?.find((c) => c.active) ?? sp?.tabs?.[0];
@@ -67,11 +96,13 @@ export function runCommon(id, { abs, rel, agent, platform }, cx) {
   }
   else if (id === "mention") mention(rel, agent.address, cx);
   else if (id === "reveal") {
-    if (platform === "windows") exec("explorer", [`/select,${abs.replace(/\//g, "\\")}`]);
+    if (machine) mapped(abs, machine, cx, (path) => exec("explorer", [`/select,${path}`]));
+    else if (platform === "windows") exec("explorer", [`/select,${abs.replace(/\//g, "\\")}`]);
     else exec("open", ["-R", abs]);
   }
   else if (id === "open") {
-    if (platform === "windows") exec("rundll32", ["url.dll,FileProtocolHandler", abs]);
+    if (machine) mapped(abs, machine, cx, (path) => exec("rundll32", ["url.dll,FileProtocolHandler", path]));
+    else if (platform === "windows") exec("rundll32", ["url.dll,FileProtocolHandler", abs.replace(/\//g, "\\")]);
     else exec(platform === "macos" ? "open" : "xdg-open", [abs]);
   }
   else return false;

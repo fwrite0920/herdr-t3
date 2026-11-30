@@ -12,7 +12,7 @@ import { step, scrollList } from "./list.js";
 import { fileIcon } from "./file-icons.js";
 import { TREE_ROW, treeRows, rowAt, treeKey, treeList, treeRow, revealRow, sortEntries } from "./file-tree.js";
 import { withTopNav, navToggle, foldAllButton, ghostButton, navOpen, setNavOpen, holdWidth } from "./nav-column.js";
-import { fileMenuItems, fileMenuView, agentFor, runCommon, mention } from "./file-menu.js";
+import { fileMenuItems, fileMenuView, agentFor, runCommon, mention, wslMachine, copyWindowsPath } from "./file-menu.js";
 import { button as drawButton } from "./button.js";
 import { KEY, migratePagePrefs, wrapLines, setWrapLines } from "./store.js";
 import { loadingState, emptyState, errorBar } from "./panel-states.js";
@@ -750,11 +750,10 @@ export default class Files extends View {
   }
 
   openExternal(st, rel, cx) {
-    if (!st.root || !rel || st.on) return;
     const platform = window()?.platform;
-    const rawAbs = join(st.root, rel);
-    const abs = platform === "windows" ? rawAbs.replace(/\//g, "\\") : rawAbs;
-    runCommon("open", { abs, rel, agent: null, platform }, cx);
+    if (!st.root || !rel || (st.on && !(wslMachine(st.on) && platform === "windows"))) return;
+    const abs = join(st.root, rel);
+    runCommon("open", { abs, rel, agent: null, platform, machine: st.on ?? null }, cx);
   }
 
   runSearch(st, query, cx) {
@@ -881,9 +880,10 @@ export default class Files extends View {
   // A row's menu: file-menu.js's items.
   menuItems(st, path) {
     const abs = join(st.root, path), agent = agentFor(st.id), platform = window()?.platform, dir = Boolean(this.rows(st).find((r) => r.path === path)?.dir);
-    const items = fileMenuItems({ page: "files", dir, remote: Boolean(st.on), platform, agent }).map((it) => ({ ...it,
-      hint: it.id === "copy-path" ? st.on ?? "" : it.id === "mention" ? agent.program?.name ?? "" : "",
-      run: (cx) => runCommon(it.id, { abs, rel: path, agent, platform }, cx) }));
+    const machine = st.on ?? null, wsl = wslMachine(machine);
+    const items = fileMenuItems({ page: "files", dir, remote: Boolean(st.on), platform, wsl, agent }).map((it) => ({ ...it,
+      hint: it.id === "copy-path" || it.id === "copy-windows-path" ? machine ?? "" : it.id === "mention" ? agent.program?.name ?? "" : "",
+      run: (cx) => runCommon(it.id, { abs, rel: path, agent, platform, machine }, cx) }));
     if (!st.on) {
       items.push({
         id: "vscode",
@@ -1014,7 +1014,7 @@ export default class Files extends View {
             cx.write_to_clipboard(st.file);
             notify({ title: "Copied path", body: st.file, level: "info" });
           }, { view: this })))
-          .when(Boolean(st.file && st.root && !st.on), (el) => el.child(ghostButton(t, MOD, "t3-files-open-default", "external-link", "Open in default app", (cx) => this.openExternal(st, st.file, cx), { view: this })))
+          .when(Boolean(st.file && st.root && (!st.on || (wslMachine(st.on) && window()?.platform === "windows"))), (el) => el.child(ghostButton(t, MOD, "t3-files-open-default", "external-link", "Open in default app", (cx) => this.openExternal(st, st.file, cx), { view: this })))
           // Open in VS Code (local spaces only)
           .when(Boolean(st.root && !st.on), (el) => el.child(ghostButton(t, MOD, "t3-files-open-vscode", "code", "Open in VS Code", () => {
             const target = st.file ? join(st.root, st.file) : st.root;
@@ -1142,8 +1142,9 @@ export default class Files extends View {
 
   // Actionable card for binary files or oversized remote images.
   binaryView(st, v, t) {
-    const abs = join(st.root, st.file), platform = window()?.platform;
-    const winAbs = platform === "windows" ? abs.replace(/\//g, "\\") : abs;
+    const abs = join(st.root, st.file), platform = window()?.platform, machine = st.on ?? null;
+    // A WSL file is on this Windows computer still: its path spelled by `wslpath` opens and reveals here like a local one.
+    const wsl = wslMachine(machine) && platform === "windows";
     const kindLabel = describeFileKind(st.file);
     const meta = v.bytes != null ? `${kindLabel} · ${formatBytes(v.bytes)}` : kindLabel;
     const revealLabel = platform === "macos" ? "Reveal in Finder" : "Reveal in File Explorer";
@@ -1155,13 +1156,15 @@ export default class Files extends View {
       .child(div().text_size(14).font_medium().text_color(t.foreground).child(nameOf(st.file)))
       .child(div().text_size(12).text_color(t.muted).child(meta))
       .when(Boolean(v.problem), (el) => el.child(div().max_w(360).text_size(12).text_color(t.dim).child(v.problem)))
-      .child(h_flex().mt(4).gap(8).items_center().justify_center()
-        .when(Boolean(!st.on), (el) => el.child(actionBtn("t3-files-bin-open", "Open in default app", "external-link", (cx) => this.openExternal(st, st.file, cx))))
-        .when(Boolean(!st.on && (platform === "macos" || platform === "windows")), (el) => el.child(actionBtn("t3-files-bin-reveal", revealLabel, "folder-open", (cx) => runCommon("reveal", { abs: winAbs, rel: st.file, agent: null, platform }, cx))))
-        .child(actionBtn("t3-files-bin-copy", st.on ? `Copy path (${st.on})` : "Copy path", "copy", (cx) => {
+      .child(h_flex().mt(4).gap(8).items_center().justify_center().when(wsl, (el) => el.flex_wrap())
+        .when(Boolean(!st.on || wsl), (el) => el.child(actionBtn("t3-files-bin-open", "Open in default app", "external-link", (cx) => this.openExternal(st, st.file, cx))))
+        .when(Boolean((!st.on && (platform === "macos" || platform === "windows")) || wsl), (el) => el.child(actionBtn("t3-files-bin-reveal", revealLabel, "folder-open", (cx) => runCommon("reveal", { abs, rel: st.file, agent: null, platform, machine }, cx))))
+        // On a WSL machine the card's copy is the Windows one; the raw Linux path stays in the row's menu.
+        .when(Boolean(wsl), (el) => el.child(actionBtn("t3-files-bin-winpath", "Copy Windows path", "copy", (cx) => copyWindowsPath(abs, machine, cx))))
+        .when(!wsl, (el) => el.child(actionBtn("t3-files-bin-copy", st.on ? `Copy path (${st.on})` : "Copy path", "copy", (cx) => {
           cx.write_to_clipboard(abs);
           notify({ title: "Copied path", body: abs, level: "info" });
-        })));
+        }))));
   }
 
   codeView(code) {

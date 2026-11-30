@@ -2,6 +2,10 @@
 
 English · [中文](CHANGELOG.zh-CN.md)
 
+## 2026-11-30
+
+- **Files** on a WSL machine (a machine whose name says `wsl`): a file or folder's menu and a binary file's card now have **Copy Windows path**, and **Reveal in File Explorer** / **Open in default app** work there too. Each asks that machine's own `wslpath -w`, which knows its distro, so `\\wsl.localhost\<distro>\home\...` opens in Windows; another remote machine says it can't map the path instead of pasting a wrong one. The toolbar's Open in default app appears for WSL files as well.
+
 ## 2026-11-27
 
 - Added two anti-glare daytime office themes (`extras/themes/matte-paper.json` warm matte parchment with moss-green accent `#355939` and `extras/themes/matte-mist.json` cool overcast slate paper with steel-blue accent `#1e5288`), automatic light-theme Catppuccin file icons (`shared/icons/cat-light/`, `shared/file-icons.js`, `shared/file-tree.js`, `mods/t3-files/main.js`), and a higher-visibility `working.svg` spinner (`mods/t3-inbox`, `mods/t3-agents`, `mods/t3-spaces`): lowered pure-white glare while keeping clean chrome/raised separation, firm borders, crisp dark charcoal UI icons (`dim`/`muted`), vivid cobalt `working` (`#1455d1`), dark ink (`~14.6:1`), clear terminal selection and amber `M` highlights, and darkened light-mode file/folder SVGs that stay sharp on light surfaces.

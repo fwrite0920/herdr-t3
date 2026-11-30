@@ -2,6 +2,10 @@
 
 [English](CHANGELOG.md) · 中文
 
+## 2026-11-30
+
+- **Files** 在 WSL 机器上（机器名带 `wsl`）：文件或目录右键菜单、二进制文件卡片新增 **Copy Windows path**，**Reveal in File Explorer** 与 **Open in default app** 也可用。三者都向该机器自己的 `wslpath -w` 查询（它知道发行版），得到 `\\wsl.localhost\<发行版>\home\...`，可直接在 Windows 打开；其他远程机器会明确提示无法转换，而不是复制一个错误路径。WSL 文件在工具栏也会出现 Open in default app。
+
 ## 2026-11-27
 
 - 新增两套面向反光办公显示器的哑光抗反光浅色主题（`extras/themes/matte-paper.json` 暖纸底配深苔绿强调色 `#355939`，以及适配冷白办公灯光的 `extras/themes/matte-mist.json` 冷雾灰底配深钢蓝强调色 `#1e5288`）、浅色主题自适应 Catppuccin 文件与文件夹图标集（`shared/icons/cat-light/`、`shared/file-icons.js`、`shared/file-tree.js`、`mods/t3-files/main.js`），以及加粗加长弧段的高可见度 `working.svg` 运行转圈图标（`t3-inbox` / `t3-agents` / `t3-spaces`）：压低纯白眩光的同时保持干净的层级与边框对比、锐利深炭灰线框图标、醒目钴蓝 `working`（`#1455d1`）、约 14.6:1 深墨正文与清晰终端选区，且 `Files` / `Review` 文件图标在浅色主题下自动切换为深色高对比版本。
