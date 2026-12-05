@@ -19,6 +19,12 @@ export function repoFacts({ exec, watchFolder, cx }) {
   const ready = {}; // machine -> its layout was readable at the last look
   let at = {}; // space -> its where() at the last look
   const watching = new Map(); // This run only: local git folders -> { wait }, each loop's own token
+  const parsedKeys = new Map(); // where() -> [machine, cwd]
+  const parseWhere = (k) => {
+    let v = parsedKeys.get(k);
+    if (!v) { v = JSON.parse(k); parsedKeys.set(k, v); }
+    return v;
+  };
   let closed = false;
 
   function unwatch(repo) {
@@ -33,17 +39,31 @@ export function repoFacts({ exec, watchFolder, cx }) {
   function due({ spaces: sp, panes: ps, machines, active, visible, folded }, now) {
     // Moved there: what it knew of that place may be old.
     const next = {};
-    for (const s of sp) next[s.id] = where(s, ps);
-    const keys = new Set(Object.values(next).filter((k) => JSON.parse(k)[1]));
+    const keys = new Set();
+    for (const s of sp) {
+      const folder = placeOf(s, ps), m = s.machine ?? null;
+      const k = JSON.stringify([m, folder]);
+      if (!parsedKeys.has(k)) parsedKeys.set(k, [m, folder]);
+      next[s.id] = k;
+      if (folder) keys.add(k);
+    }
     // Where no space is any more: forgotten, so a commit looks only where spaces are and a repo none is in isn't watched.
-    for (const k of Object.keys(git)) if (!keys.has(k)) { delete git[k]; unsure.delete(k); }
+    for (const k of Object.keys(git)) if (!keys.has(k)) { delete git[k]; unsure.delete(k); parsedKeys.delete(k); }
     for (const k of Object.keys(checked)) if (!keys.has(k)) delete checked[k];
     // Not while a place is unanswered: a cd within a repo would let it go and watch it again.
-    if ([...keys].every((k) => k in git)) {
-      const used = new Set(Object.values(git).filter(Boolean).map((g) => JSON.parse(g.repo)).filter(([on]) => !on).map(([, repo]) => repo));
+    let allAnswered = true;
+    for (const k of keys) if (!(k in git)) { allAnswered = false; break; }
+    if (allAnswered && watching.size > 0) {
+      const used = new Set();
+      for (const g of Object.values(git)) {
+        if (!g) continue;
+        const [on, repo] = parseWhere(g.repo);
+        if (!on) used.add(repo);
+      }
       for (const repo of watching.keys()) if (!used.has(repo)) unwatch(repo);
     }
-    const due = new Set([...keys].filter((k) => !(k in git) && !(k in checked)));
+    const due = new Set();
+    for (const k of keys) if (!(k in git) && !(k in checked)) due.add(k);
     for (const [id, k] of Object.entries(next)) if (at[id] && at[id] !== k && keys.has(k)) due.add(k);
     at = next;
     const spaceOf = {};
@@ -57,13 +77,13 @@ export function repoFacts({ exec, watchFolder, cx }) {
     busy = nextBusy;
     for (const m of machines) {
       const readable = m.layout === "ready";
-      if (readable && ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
+      if (readable && ready[m.name] === false) for (const k of keys) if (parseWhere(k)[0] === m.name) due.add(k);
       ready[m.name] = readable;
     }
     if (active && visible) {
       for (const k of keys) {
         const asks = git[k] || unsure.has(k);
-        if (asks && !folded.has(JSON.parse(k)[0]) && now - (checked[k] ?? 0) > FALLBACK) due.add(k);
+        if (asks && !folded.has(parseWhere(k)[0]) && now - (checked[k] ?? 0) > FALLBACK) due.add(k);
       }
     }
     return due;
@@ -112,12 +132,16 @@ export function repoFacts({ exec, watchFolder, cx }) {
         return;
       }
       // The repo's own .git folder names it; a worktree's top differs from it.
-      const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
-      const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on });
+      const [top, common] = await Promise.all([
+        exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }),
+        exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on }),
+      ]);
       if (!wanted()) return;
       const repo = common.stdout.trim();
       const name = repo.endsWith("/.git") ? base(repo.slice(0, -5)) : base(repo).replace(/\.git$/, "");
-      const info = { name, branch: null, ahead: 0, behind: 0, repo: JSON.stringify([on, repo]), linked: repo !== `${top.stdout.trim()}/.git` };
+      const repoKey = JSON.stringify([on, repo]);
+      if (!parsedKeys.has(repoKey)) parsedKeys.set(repoKey, [on, repo]);
+      const info = { name, branch: null, ahead: 0, behind: 0, repo: repoKey, linked: repo !== `${top.stdout.trim()}/.git` };
       for (const line of r.stdout.split("\n")) {
         if (line.startsWith("# branch.head ")) info.branch = line.slice(14);
         else if (line.startsWith("# branch.ab ")) {

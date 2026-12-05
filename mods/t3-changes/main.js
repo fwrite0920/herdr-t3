@@ -40,8 +40,10 @@ function isChangesActive() {
 }
 
 const norm = (p) => (p ? p.replace(/\\/g, "/").replace(/\/+$/, "") : "");
-const isWin = () => (typeof window === "function" ? window()?.platform === "windows" : false);
-const normKey = (p) => (isWin() ? norm(p).toLowerCase() : norm(p));
+const normKey = (p) => {
+  const path = norm(p);
+  return /^(?:[a-z]:(?:\/|$)|\/\/[^/]+\/)/i.test(path) ? path.toLowerCase() : path;
+};
 
 function location() {
   const sp = spaces().find((s) => s.active);
@@ -59,7 +61,46 @@ const key = () => {
 };
 
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"];
-const countLines = (text) => (text ? text.split("\n").length - Number(text.endsWith("\n")) : 0);
+const countLines = (text) => {
+  if (!text) return 0;
+  let n = 0;
+  const len = text.length;
+  for (let i = 0; i < len; i++) if (text.charCodeAt(i) === 10) n++;
+  return text.charCodeAt(len - 1) === 10 ? n : n + 1;
+};
+const extractLines = (text, max, startAtHunk = false) => {
+  if (!text) return [];
+  let pos = 0;
+  const len = text.length;
+  const end = len > 0 && text.charCodeAt(len - 1) === 10 ? len - 1 : len;
+  if (startAtHunk) {
+    if (!text.startsWith("@@")) {
+      const idx = text.indexOf("\n@@");
+      if (idx < 0 || idx >= end) return null;
+      pos = idx + 1;
+    }
+  }
+  const out = [];
+  while (pos <= end && out.length < max) {
+    const nl = text.indexOf("\n", pos);
+    if (nl < 0 || nl >= end) {
+      out.push(text.slice(pos, end));
+      break;
+    }
+    out.push(text.slice(pos, nl));
+    pos = nl + 1;
+  }
+  return out;
+};
+const calcDiffWidth = (lines) => {
+  let w = 300;
+  for (let i = 0; i < lines.length; i++) {
+    const lw = lines[i].length * 7 + 96;
+    if (lw > w) w = lw;
+  }
+  return w;
+};
+const WRAP_SIZES_CACHE = new WeakMap();
 
 function shortIso(iso) {
   if (!iso) return "";
@@ -357,8 +398,9 @@ export default class Changes extends View {
 
   openWorktreeSpace(wt, cx) {
     if (!wt?.path || wt.bare) return;
-    const on = this.on ?? null;
-    const hit = spaces().find((s) => normKey(s.folder) === normKey(wt.path) && (s.machine ?? null) === on);
+    const on = this.on || null;
+    const target = normKey(wt.path);
+    const hit = spaces().find((s) => (s.machine || null) === on && normKey(s.folder) === target);
     if (hit) {
       run("space.select", { id: hit.id });
       this.flash(`Switched to ${hit.name || wt.branch || wt.path}`, "ok", cx);
@@ -432,20 +474,6 @@ export default class Changes extends View {
         const hasHead = head.code === 0;
         const headSha = hasHead ? head.stdout.trim() : "";
 
-        const stats = {};
-        const results = hasHead
-          ? [await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"])]
-          : [await git(["diff", "--cached", "--numstat", "-z", "--no-renames"]), await git(["diff", "--numstat", "-z", "--no-renames"])];
-        for (const result of results) {
-          if (result.code !== 0) throw new Error(result.stderr);
-          for (const entry of result.stdout.split("\0")) {
-            const [a, d, ...parts] = entry.split("\t");
-            if (!parts.length) continue;
-            const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
-            stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
-          }
-        }
-
         const rawEntries = status.stdout.split("\0").filter(Boolean);
         let headerLine = "";
         const fileEntries = [];
@@ -455,6 +483,25 @@ export default class Changes extends View {
             continue;
           }
           fileEntries.push(entry);
+        }
+
+        const stats = {};
+        if (fileEntries.length > 0) {
+          const results = hasHead
+            ? [await git(["diff", "HEAD", "--numstat", "-z", "--no-renames"])]
+            : await Promise.all([
+                git(["diff", "--cached", "--numstat", "-z", "--no-renames"]),
+                git(["diff", "--numstat", "-z", "--no-renames"]),
+              ]);
+          for (const result of results) {
+            if (result.code !== 0) throw new Error(result.stderr);
+            for (const entry of result.stdout.split("\0")) {
+              const [a, d, ...parts] = entry.split("\t");
+              if (!parts.length) continue;
+              const path = parts.join("\t"), old = stats[path] ?? { add: 0, del: 0 };
+              stats[path] = { add: old.add + (Number(a) || 0), del: old.del + (Number(d) || 0), binary: a === "-" };
+            }
+          }
         }
 
         const files = [];
@@ -884,7 +931,7 @@ export default class Changes extends View {
         const r = await exec("git", [...READ, "stash", "show", "-p", "--include-untracked", "--no-color", stash.ref], { cwd: root, on });
         if (key() !== context || this.openStashRef !== stash.ref) return;
         const lines = r.code === 0 && r.stdout.trim()
-          ? r.stdout.replace(/\n$/, "").split("\n").slice(0, 1500)
+          ? extractLines(r.stdout, 1500, false)
           : ["No text diff for this stash"];
         this.setStashLines(lines.map((l) => (l.length > 4000 ? l.slice(0, 4000) + "…" : l)));
       } catch (e) {
@@ -899,45 +946,64 @@ export default class Changes extends View {
   async load(path, section, context) {
     const file = this.files.find((f) => f.path === path), root = this.root, on = this.on;
     if (!file) return;
-    let lines;
+    let lines, rawPayload = null;
     if (file.fresh || (!this.hasHead && file.status === "A" && section !== "staged")) {
       const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
+      rawPayload = text === null ? "__NULL__" : text;
+      if (this.lastLoadKey === `${context}\0${path}\0${section}` && this.lastLoadRaw === rawPayload && this.rows.length) {
+        if (text !== null && !text.includes("\0")) file.add = countLines(text);
+        return;
+      }
       if (text === null) lines = ["Cannot preview this file (binary, too large, or unreadable)"];
       else if (text.includes("\0")) lines = ["Binary file · no text diff"];
       else {
         file.add = countLines(text);
-        lines = [`@@ -0,0 +1,${file.add} @@`, ...text.slice(0, 400000).replace(/\n$/, "").split("\n").slice(0, 1500).map((l) => `+${l}`)];
+        const body = extractLines(text.length > 400000 ? text.slice(0, 400000) : text, 1499, false);
+        lines = new Array(body.length + 1);
+        lines[0] = `@@ -0,0 +1,${file.add} @@`;
+        for (let i = 0; i < body.length; i++) lines[i + 1] = `+${body[i]}`;
       }
     } else {
       const args = buildWorkingDiffArgs(file, { section, hasHead: this.hasHead });
       const r = await exec("git", [...READ, ...args], { cwd: root, on });
       if (r.code !== 0) throw new Error(r.stderr);
-      const all = r.stdout.replace(/\n$/, "").split("\n"), first = all.findIndex((l) => l.startsWith("@@"));
-      lines = first < 0 ? [file.binary ? "Binary file changed" : "No text diff available"] : all.slice(first);
+      rawPayload = r.stdout;
+      if (this.lastLoadKey === `${context}\0${path}\0${section}` && this.lastLoadRaw === rawPayload && this.rows.length) {
+        return;
+      }
+      const extracted = extractLines(r.stdout, 1500, true);
+      lines = !extracted ? [file.binary ? "Binary file changed" : "No text diff available"] : extracted;
     }
     if (key() === context && this.open === path && this.openSection === section) {
-      this.setLines(lines.slice(0, 1500).map((line) => (line.length > 4000 ? line.slice(0, 4000) + "… (line truncated)" : line)), path);
+      this.lastLoadKey = `${context}\0${path}\0${section}`;
+      this.lastLoadRaw = rawPayload;
+      const capped = lines.length > 1500 ? lines.slice(0, 1500) : lines;
+      for (let i = 0; i < capped.length; i++) {
+        if (capped[i].length > 4000) capped[i] = capped[i].slice(0, 4000) + "… (line truncated)";
+      }
+      this.setLines(capped, path);
     }
   }
 
   setLines(lines, filePath = "") {
+    if (!lines.length) { this.lastLoadKey = ""; this.lastLoadRaw = null; }
     this.rows = colorizeDiffRows(diffRows(lines), filePath);
-    this.diffWidth = Math.max(300, ...lines.map((line) => line.length * 7 + 96));
+    this.diffWidth = calcDiffWidth(lines);
   }
 
   setBranchLines(lines, filePath = "") {
     this.branchDiffRows = colorizeDiffRows(diffRows(lines), filePath);
-    this.branchDiffWidth = Math.max(300, ...lines.map((line) => line.length * 7 + 96));
+    this.branchDiffWidth = calcDiffWidth(lines);
   }
 
   setCommitLines(lines, filePath = "") {
     this.commitDiffRows = colorizeDiffRows(diffRows(lines), filePath);
-    this.commitDiffWidth = Math.max(300, ...lines.map((line) => line.length * 7 + 96));
+    this.commitDiffWidth = calcDiffWidth(lines);
   }
 
   setStashLines(lines) {
     this.stashDiffRows = colorizeDiffRows(diffRows(lines), "");
-    this.stashDiffWidth = Math.max(300, ...lines.map((line) => line.length * 7 + 96));
+    this.stashDiffWidth = calcDiffWidth(lines);
   }
 
   pick(path, section, cx) {
@@ -1107,8 +1173,20 @@ export default class Changes extends View {
       const charW = this.charWidth || 7.0;
       const wideCols = this.wideWidth && this.charWidth ? (this.wideWidth / this.charWidth) : 2;
       const cols = Math.max(16, Math.floor((this.diffViewWidth - DIFF_GUTTER_W - 22) / charW));
+      const wideKey = Math.round(wideCols * 100);
       const wrapId = `${id}-wrap`;
-      const itemSizes = rows.map((row) => (row.kind === "@" || row.kind === "file" ? ROW_H : wrapRowLines(row, cols, wideCols).length * ROW_H));
+      let cachedSizes = WRAP_SIZES_CACHE.get(rows);
+      let itemSizes;
+      if (cachedSizes && cachedSizes.cols === cols && cachedSizes.wideKey === wideKey && cachedSizes.len === rows.length) {
+        itemSizes = cachedSizes.itemSizes;
+      } else {
+        itemSizes = new Array(rows.length);
+        for (let i = 0; i < rows.length; i++) {
+          const row = rows[i];
+          itemSizes[i] = row.kind === "@" || row.kind === "file" ? ROW_H : wrapRowLines(row, cols, wideCols).length * ROW_H;
+        }
+        WRAP_SIZES_CACHE.set(rows, { cols, wideKey, len: rows.length, itemSizes });
+      }
       return div().id(`${wrapId}-box`).flex_1().min_h(0).relative().overflow_hidden().font_family(mono).text_size(11.5)
         .on_size_change((size, cx) => {
           const w = Math.floor(size.width / z);
@@ -1358,13 +1436,13 @@ export default class Changes extends View {
     const dragging = this.dragSplit?.which === "changes";
     const listH = dragging ? Math.max(SPLIT_MIN, Math.min(SPLIT_MAX, this.dragSplit.height)) : this.changesSplit;
 
-    const items = isTree
+    const items = !this.listOpen ? [] : (isTree
       ? buildChangeTree(this.branchFiles, this.collapsed, "branch").map((row) =>
           row.kind === "dir"
             ? this.dirRow(row, t)
             : this.fileRow(row.file, t, "branch", row.depth, (f, cx) => this.pickBranchFile(f, cx), this.branchFileOpen === row.file.path))
       : this.branchFiles.map((f) =>
-          this.fileRow(f, t, "branch", null, (item, cx) => this.pickBranchFile(item, cx), this.branchFileOpen === f.path));
+          this.fileRow(f, t, "branch", null, (item, cx) => this.pickBranchFile(item, cx), this.branchFileOpen === f.path)));
 
     return v_flex().flex_1().min_h(0)
       .child(h_flex().h(26).flex_none().px(10).gap(6).items_center().bg(t.raised).border_b(1).border_color(t.border).text_size(10.5)
@@ -1428,15 +1506,15 @@ export default class Changes extends View {
     const hunkCount = this.rows.filter((r) => r.kind === "@").length;
     const isTree = this.viewMode === "tree";
 
-    const stagedItems = splitSections
+    const stagedItems = this.listOpen && splitSections
       ? (isTree ? buildChangeTree(stagedFiles, this.collapsed, "staged").map((row) => row.kind === "dir" ? this.dirRow(row, t) : this.fileRow(row.file, t, "staged", row.depth))
         : stagedFiles.map((f) => this.fileRow(f, t, "staged")))
       : [];
-    const unstagedItems = splitSections
+    const unstagedItems = this.listOpen && splitSections
       ? (isTree ? buildChangeTree(unstagedFiles, this.collapsed, "unstaged").map((row) => row.kind === "dir" ? this.dirRow(row, t) : this.fileRow(row.file, t, "unstaged", row.depth))
         : unstagedFiles.map((f) => this.fileRow(f, t, "unstaged")))
       : [];
-    const allItems = !splitSections
+    const allItems = this.listOpen && !splitSections
       ? (isTree ? buildChangeTree(this.files, this.collapsed, "all").map((row) => row.kind === "dir" ? this.dirRow(row, t) : this.fileRow(row.file, t, "all", row.depth))
         : this.files.map((f) => this.fileRow(f, t, "all")))
       : [];
@@ -1537,18 +1615,20 @@ export default class Changes extends View {
     const nodeColor = isHead ? t.accent : laneColors[lane.col % laneColors.length];
     const cxPos = lane.col * colW + 5;
 
-    const topSet = new Set(lane.lanesTop);
-    const botSet = new Set(lane.lanesBottom);
-    const allCols = new Set([...lane.lanesTop, ...lane.lanesBottom, lane.col]);
+    let topMask = 0, botMask = 0, allMask = 1 << lane.col;
+    for (let k = 0; k < lane.lanesTop.length; k++) { const b = 1 << lane.lanesTop[k]; topMask |= b; allMask |= b; }
+    for (let k = 0; k < lane.lanesBottom.length; k++) { const b = 1 << lane.lanesBottom[k]; botMask |= b; allMask |= b; }
 
     const els = [];
-    for (const col of allCols) {
+    for (let col = 0; allMask !== 0; col++, allMask >>>= 1) {
+      if ((allMask & 1) === 0) continue;
       const x = col * colW + 5;
       const color = col === 0 ? t.border : (laneColors[col % laneColors.length] + "88");
-      if (i > 0 && topSet.has(col)) {
+      const bit = 1 << col;
+      if (i > 0 && (topMask & bit)) {
         els.push(div().absolute().left(x).top(0).w(1.5).h(22).bg(color));
       }
-      if (i < total - 1 && botSet.has(col)) {
+      if (i < total - 1 && (botMask & bit)) {
         els.push(div().absolute().left(x).top(22).w(1.5).h(22).bg(color));
       }
     }
@@ -1568,10 +1648,10 @@ export default class Changes extends View {
     return div().relative().w(width).h_full().flex_none().children(els);
   }
 
-  commitRow(c, lane, i, total, t) {
+  commitRow(c, lane, i, total, t, mono) {
     const selected = this.selectedCommit?.sha === c.sha;
     const cardHover = t.foreground + "12", cardOn = t.foreground + "1f";
-    const mono = settings().font_family ?? "JetBrains Mono";
+    const font = mono ?? settings().font_family ?? "JetBrains Mono";
     return h_flex().id(`commit-row-${c.shortSha}-${i}`).h(44).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
       .when(selected, (el) => el.bg(cardOn))
       .when(!selected, (el) => el.hover((s) => s.bg(cardHover)))
@@ -1585,7 +1665,7 @@ export default class Changes extends View {
           .children(c.refs.slice(0, 3).map((r) => this.refPill(r, t)))
           .when(c.refs.length > 3, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${c.refs.length - 3}`))))
         .child(h_flex().w_full().min_w(0).gap(6).items_center().text_size(10.5)
-          .child(div().flex_none().font_family(mono).text_color(selected ? t.accent : t.muted).child(c.shortSha))
+          .child(div().flex_none().font_family(font).text_color(selected ? t.accent : t.muted).child(c.shortSha))
           .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(c.author))
           .when(c.isMerge, (el) => el.child(div().flex_none().px(4).rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child("merge")))
           .child(div().flex_none().text_color(t.dim).child(c.relTime))))
@@ -1610,13 +1690,13 @@ export default class Changes extends View {
     const totalDel = this.commitFiles.reduce((n, f) => n + f.del, 0);
     const openFile = this.commitFiles.find((f) => f.path === this.commitFileOpen);
 
-    const fileItems = this.commitTree
+    const fileItems = !this.commitFilesOpen ? [] : (this.commitTree
       ? buildChangeTree(this.commitFiles, this.collapsed, "commit").map((row) =>
           row.kind === "dir"
             ? this.dirRow(row, t)
             : this.fileRow(row.file, t, "commit", row.depth, (f, cx) => this.pickCommitFile(f, cx), this.commitFileOpen === row.file.path))
       : this.commitFiles.map((f) =>
-          this.fileRow(f, t, "commit", null, (item, cx) => this.pickCommitFile(item, cx), this.commitFileOpen === f.path));
+          this.fileRow(f, t, "commit", null, (item, cx) => this.pickCommitFile(item, cx), this.commitFileOpen === f.path)));
 
     return v_flex().id("commit-inspector").flex_1().min_h(0)
       .child(v_flex().flex_none().px(10).py(8).gap(5).bg(t.raised).border_b(1).border_color(t.border)
@@ -1682,10 +1762,17 @@ export default class Changes extends View {
 
   renderLogBody(t) {
     const cardHover = t.foreground + "12";
-    const visible = this.appliedQuery === this.logQuery.trim()
-      ? this.commits
-      : filterCommits(this.commits, this.logQuery);
-    const lanes = assignGraphLanes(visible);
+    const mono = settings().font_family ?? "JetBrains Mono";
+    let visible, lanes;
+    if (this._logCache && this._logCache.commits === this.commits && this._logCache.q === this.logQuery && this._logCache.aq === this.appliedQuery) {
+      ({ visible, lanes } = this._logCache);
+    } else {
+      visible = this.appliedQuery === this.logQuery.trim()
+        ? this.commits
+        : filterCommits(this.commits, this.logQuery);
+      lanes = assignGraphLanes(visible);
+      this._logCache = { commits: this.commits, q: this.logQuery, aq: this.appliedQuery, visible, lanes };
+    }
     const hasDetail = Boolean(this.selectedCommit);
     const dragging = this.dragSplit?.which === "log";
     const listH = dragging ? Math.max(SPLIT_MIN, Math.min(SPLIT_MAX, this.dragSplit.height)) : this.logSplit;
@@ -1725,7 +1812,7 @@ export default class Changes extends View {
           .when(hasDetail, (e) => e.flex_none().h(listH).border_b(1).border_color(t.border))
           .when(!hasDetail, (e) => e.flex_1().min_h(0))
           .child(v_flex().id("git-log-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
-            .when(visible.length > 0, (g) => g.children(visible.map((c, i) => this.commitRow(c, lanes[i], i, visible.length, t))))
+            .when(visible.length > 0, (g) => g.children(visible.map((c, i) => this.commitRow(c, lanes[i], i, visible.length, t, mono))))
             .when(this.logHasMore && visible.length > 0, (g) => g.child(
               h_flex().id("log-load-more").h(28).mt(4).flex_none().items_center().justify_center().rounded(6).cursor_pointer()
                 .bg(t.raised).text_size(11.5).text_color(t.muted)
@@ -1855,16 +1942,20 @@ export default class Changes extends View {
   }
 
   render(cx) {
-    if (key() !== this.context && !this.refreshQueued) {
+    if (!this.dragSplit && key() !== this.context && !this.refreshQueued) {
       this.refreshQueued = true;
       cx.timer.after(0, (c) => { this.refreshQueued = false; this.refresh(c, { full: true }); });
     }
     const t = theme();
     const z = Number(settings()?.zoom) || 1;
-    const add = this.files.reduce((n, f) => n + f.add, 0);
-    const del = this.files.reduce((n, f) => n + f.del, 0);
-    const stagedCount = this.files.filter((f) => f.staged).length;
-    const conflictCount = this.files.filter((f) => f.status === "U").length;
+    let add = 0, del = 0, stagedCount = 0, conflictCount = 0;
+    for (let i = 0; i < this.files.length; i++) {
+      const f = this.files[i];
+      add += f.add;
+      del += f.del;
+      if (f.staged) stagedCount++;
+      if (f.status === "U") conflictCount++;
+    }
 
     return v_flex().id("t3-changes").size_full().min_h(0).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .when(Boolean(this.dragSplit), (el) => el.cursor_row_resize())

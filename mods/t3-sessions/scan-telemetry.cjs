@@ -1,4 +1,4 @@
-const fs = require("fs"), os = require("os"), { execSync, execFileSync } = require("child_process");
+const fs = require("fs"), os = require("os"), { execFileSync } = require("child_process");
 const NL = String.fromCharCode(10);
 function unquoteArg(v) {
   if (typeof v !== "string") return v ?? "";
@@ -17,24 +17,30 @@ const h = normPath(process.argv[2] || os.homedir());
 let root = normPath(process.argv[3] || process.cwd());
 const termAddr = process.argv[4] || "t12";
 const appHint = String(process.argv[5] || "").toLowerCase();
+const appDir = process.argv[6] || h + "/.config/herdr-app";
+const nativeWsl = Boolean(process.argv[7]);
 
 const isChatPane = termAddr.startsWith("chat:");
 const chatId = isChatPane ? termAddr.slice(5) : null;
 let chatData = null;
 if (isChatPane && chatId) {
   try {
-    const cp = h + "/.config/herdr-app/chats/" + chatId + ".json";
+    const cp = appDir + "/chats/" + chatId + ".json";
     if (fs.existsSync(cp)) chatData = JSON.parse(fs.readFileSync(cp, "utf8"));
   } catch {}
 }
 
 let termData = null;
 if (!isChatPane) {
-  try { termData = JSON.parse(execSync("hc get " + termAddr, { timeout: 1000, stdio: ["ignore", "pipe", "ignore"] }).toString()); } catch {}
+  try {
+    const raw = process.argv[8] ?? execFileSync("hc", ["get", termAddr, "--json"], { timeout: 1000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    termData = JSON.parse(raw);
+  } catch {}
 }
 
 const isRemote = !isChatPane && termAddr.includes("/"), machine = isRemote ? termAddr.split("/")[0] : null;
-const isWsl = machine === "wsl" || termAddr.startsWith("wsl/") || termData?.foreground?.cwd?.startsWith("/home");
+const localNativeWsl = nativeWsl && !isRemote;
+const legacyWsl = machine === "wsl" || (!isRemote && process.platform === "win32" && termData?.foreground?.cwd?.startsWith("/home"));
 
 function getWslDistros() {
   if (process.platform !== "win32") return [];
@@ -48,7 +54,7 @@ const turnNum = termData?.turn || (chatData?.messages ? chatData.messages.filter
 let cwd = normPath(chatData?.cwd) || normPath(termData?.foreground?.cwd) || normPath(termData?.cwd) || root || h;
 
 let wslPrefix = "", wslHome = "";
-if (isWsl && process.platform === "win32") {
+if (legacyWsl && process.platform === "win32") {
   const userHint = (cwd.match(/^\/home\/([^/]+)/) || [])[1] || "";
   for (const distro of getWslDistros()) {
     const base = "//wsl.localhost/" + distro;
@@ -62,7 +68,7 @@ if (isWsl && process.platform === "win32") {
   }
 }
 const effectiveHome = wslHome || h;
-let effectiveCwd = (isWsl && wslPrefix && cwd.startsWith("/")) ? (wslPrefix + cwd) : cwd;
+const effectiveCwd = wslPrefix && cwd.startsWith("/") ? wslPrefix + cwd : cwd;
 
 function isSameOrSubPath(cand, target, homeDir) {
   if (!cand || !target) return false;
@@ -164,15 +170,16 @@ function fetchRemoteBundle(machineName, remoteCwd, agent) {
   } catch { return null; }
 }
 
-const remoteBundle = (isRemote && !isWsl && machine) ? fetchRemoteBundle(machine, cwd, agentType) : null;
+const remoteBundle = isRemote && (!legacyWsl || nativeWsl) ? fetchRemoteBundle(machine, cwd, agentType) : null;
 
 const extNames = [];
 if (remoteBundle) {
   for (const it of (remoteBundle.extNames || [])) extNames.push(it);
 } else {
-  const sDirs = isWsl
+  const sDirs = legacyWsl
     ? [effectiveHome + "/.codex/skills", effectiveHome + "/.agents/skills", effectiveHome + "/.omp/agent/skills", effectiveHome + "/.pi/agent/skills", effectiveCwd + "/.agents/skills", effectiveCwd + "/.codex/skills"]
     : [h + "/.gemini/antigravity-cli/skills", h + "/.gemini/antigravity-cli/builtin/skills", h + "/.gemini/config/plugins", h + "/.omp/agent/skills", h + "/.omp/agent/extensions", h + "/.pi/agent/skills", h + "/.pi/agent/extensions", root + "/.agents/skills", root + "/.codex/skills"];
+  if (localNativeWsl) sDirs.push(h + "/.codex/skills", h + "/.agents/skills");
   for (const sd of sDirs) {
     try {
       for (const it of fs.readdirSync(sd)) {
@@ -208,10 +215,10 @@ function queryGitInfo(dirPath) {
   let gitBranch = "no repo", gitClean = true, gitChanges = "—";
   try {
     const q = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
-    const gCmd = isRemote && machine !== "wsl" ? ["exec", "--on", machine, `git -C ${q(dirPath)} status --porcelain -b`]
-      : isWsl ? ["exec", "--on", "wsl", `git -C ${q(dirPath)} status --porcelain -b`]
+    const gitMachine = machine || (legacyWsl ? "wsl" : null);
+    const gCmd = gitMachine ? ["exec", "--on", gitMachine, `git -C ${q(dirPath)} status --porcelain -b`]
       : ["-C", dirPath, "status", "--porcelain", "-b"];
-    const gBin = isRemote || isWsl ? "hc" : "git";
+    const gBin = gitMachine ? "hc" : "git";
     const out = execFileSync(gBin, gCmd, { timeout: 1200, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
     if (out) {
       const lines = out.split(NL);
@@ -256,7 +263,7 @@ let telemetry = {
   headroom: 35, health: "充裕", healthColor: "#34d399",
   builtinTools: builtinNames.length, extTools: extNames.length, totalTools: builtinNames.length + extNames.length,
   builtinNames, extNames, stepCount: turnNum * 2, storage: "saved", cwd, gitBranch, gitClean, gitChanges,
-  machine: isRemote && machine !== "wsl" ? machine : isWsl ? "WSL" : "local",
+  machine: isRemote && !legacyWsl ? machine : legacyWsl || localNativeWsl ? "WSL" : "local",
   breakdown: { sys: 0, sysPct: 0, tools: 0, toolsPct: 0, msg: 0, msgPct: 0, res: 0, resPct: 0 }
 };
 
@@ -615,7 +622,7 @@ if (agentType === "antigravity") {
               const o = JSON.parse(line);
               const scwd = normPath(o.payload?.cwd || "");
               if (scwd) {
-                if (isSameOrSubPath(scwd, cwd, isWsl ? "/home/" + (effectiveHome.split("/").pop() || "") : h)) {
+                if (isSameOrSubPath(scwd, cwd, wslHome ? "/home/" + (effectiveHome.split("/").pop() || "") : h)) {
                   latestFile = cand.path;
                   matched = true;
                 }

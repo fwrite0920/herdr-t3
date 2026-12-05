@@ -191,7 +191,9 @@ export default class BetterSearch extends View {
         }
         if (token !== this.workToken) return;
         this[key] = got;
-        if (this.rows()[this.at]?.kind === "head" || !this.rows()[this.at]) this.at = this.firstPick();
+        this._rowsCache = null;
+        const list = this.rows();
+        if (list[this.at]?.kind === "head" || !list[this.at]) this.at = Math.max(0, list.findIndex((r) => r.kind !== "head"));
         cx.notify();
       });
       if (kind === "prs" && this.has.pr) fill("prs", async () => {
@@ -244,11 +246,23 @@ export default class BetterSearch extends View {
   }
 
   data() {
-    const live = terminals().filter((x) => x.state === "live");
+    const allTerms = terminals();
+    const byParent = new Map();
+    for (let i = 0; i < allTerms.length; i++) {
+      const x = allTerms[i];
+      if (x.state !== "live" || x.parent == null) continue;
+      let arr = byParent.get(x.parent);
+      if (!arr) { arr = []; byParent.set(x.parent, arr); }
+      arr.push(x.address);
+    }
     const teamOf = (mine) => {
       let n = 0;
-      const walk = (a) => live.filter((x) => x.parent === a).forEach((k) => (n++, walk(k.address)));
-      mine.forEach((a) => walk(a.address));
+      const walk = (a) => {
+        const kids = byParent.get(a);
+        if (!kids) return;
+        for (let i = 0; i < kids.length; i++) { n++; walk(kids[i]); }
+      };
+      for (let i = 0; i < mine.length; i++) walk(mine[i].address);
       return n;
     };
     if (this.entriesFor !== this.has.config) this.entries = null;
@@ -396,11 +410,16 @@ export default class BetterSearch extends View {
     const base = strong ? t.foreground : t.muted;
     if (!hits?.length) return div().truncate().text_color(base).child(text);
     const parts = [];
-    [...text].forEach((ch, i) => {
-      const lit = hits.includes(i);
+    let h = 0;
+    const hLen = hits.length;
+    let i = 0;
+    for (const ch of text) {
+      while (h < hLen && hits[h] < i) h++;
+      const lit = h < hLen && hits[h] === i;
       if (parts.length && parts[parts.length - 1][1] === lit) parts[parts.length - 1][0] += ch;
       else parts.push([ch, lit]);
-    });
+      i++;
+    }
     return h_flex().min_w(0).overflow_hidden().children(parts.map(([s, lit]) => div().flex_none().text_color(lit ? t.accent : base).when(lit, (d) => d.font_semibold()).child(s.replace(/ /g, "\u00a0"))));
   }
 
@@ -519,7 +538,9 @@ export default class BetterSearch extends View {
     // Opens on the tab you were in before, so Enter goes back; else where you are.
     if (this.at === null) {
       const back = rows.findIndex((r) => r.kind === "tab" && r.last);
-      this.at = back >= 0 ? back : Math.max(0, rows.findIndex((r) => r.kind === "tab" && r.here), this.firstPick());
+      const here = back >= 0 ? back : rows.findIndex((r) => r.kind === "tab" && r.here);
+      const first = here >= 0 ? here : Math.max(0, rows.findIndex((r) => r.kind !== "head"));
+      this.at = first;
     }
     this.at = Math.min(this.at, Math.max(0, rows.length - 1));
     const chip = this.compose ? `Message to ${this.compose.name}:` : this.attach ? `Hand ${this.attach.rel} to` : null;

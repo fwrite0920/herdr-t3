@@ -236,15 +236,17 @@ export default class Pane extends View {
   render() {
     const t = theme();
     if (props()?.kids) return this.kidsMenu(t);
-    const p = this.me();
+    const ps = panes(), sp = spaces();
+    const p = ps.find((q) => q.pane === props()?.pane);
     // Home has no header, mod or shell (docs/adr/0005): nothing to split, zoom or close, and the brand bar's lit mark tells where this is.
-    if (!p || spaces().find((s) => s.id === shared(KEY.home))?.tabs.some((c) => c.id === p.tab)) return div();
-    const named = namer()(p);
+    if (!p || sp.find((s) => s.id === shared(KEY.home))?.tabs.some((c) => c.id === p.tab)) return div();
+    const all = terminals(), ag = agents();
+    const named = namer(all, sp, ag)(p);
     const pic = programIcon(programOf(p), 14, t.muted);
     // A name that is only the program's says what its icon already does.
     // With the Inbox the bar's breadcrumb names the agent in view: an agent's pane shown alone (its tab's only one, or zoomed)
     // doesn't say it again. Split, the names tell the panes apart.
-    const alone = p.zoomed || panes().filter((q) => q.tab === p.tab).length === 1;
+    const alone = p.zoomed || ps.filter((q) => q.tab === p.tab).length === 1;
     const inbox = sidebarParts(layout()).stack?.active === "inbox";
     const crumbed = alone && inbox && Boolean(p.terminal);
     const name = crumbed || (!p.mod && pic && named === p.program?.name) ? "" : named;
@@ -252,8 +254,7 @@ export default class Pane extends View {
     // step down, back up while hovered. Its status mark (what needs the person) and its buttons stay as they are.
     const quiet = !alone && !p.focused && !this.hovered;
     // Its agent with the sub-agents it started (tree.js).
-    const all = terminals();
-    const kids = subAgents(agents(), all)(p.terminal);
+    const kids = subAgents(ag, all)(p.terminal);
     const st = p.mod ? modStatus(p) : treeStatus(ownStatus(p.status, p.terminal, all), kids);
     // Put away, it's no news (no done dot, in either mode). With the Inbox chosen the header says so, as its Inbox row does
     // (docs/adr/0002): a snooze with its clock and time left, else Settle's check. At work or needing the person, that shows first.

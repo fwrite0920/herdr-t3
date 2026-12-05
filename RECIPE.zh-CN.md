@@ -90,7 +90,7 @@ Files 只读，根是 space 所在机器的 `folder`，不跟终端 cwd。工具
 
 仅本页、space、窗口都可见才刷新：回来立即读，通常本机每 5s、远程每 10s，慢读取延长。文本只在变化时重读，图片重新点选才刷新。图片（`png`/`jpg`/`jpeg`/`gif`/`webp`/`svg`/`bmp`/`ico`/`avif`，远程上限 4 MB）顶部提供 32px 控制条（格式／尺寸／大小、`Fit`/`Width`/`100%`/`−`/`+` 缩放，长截屏自动按 `Width` 滚动浏览，`Auto`/`Light`/`Dark` 画布背景）与双轴滚动视口。超过 1 MB 的文本展示前 256 KB 截断预览；二进制或超限文件展示带图标、类型、大小与外部打开／定位／复制路径的卡片；Markdown／HTML 相对链接可在页内跳转，压缩 JSON 自动美化并支持 `Pretty`/`Raw` 切换。真正的读取／列目录失败用 Retry。完整内容和 Editor 只保留最近显示的三个 space，更早只留轻量阅读选择，回来重读。
 
-文件／目录右键：Copy path（远程带机器）、Copy relative path、Mention in agent，本机另有 Reveal in Finder（Windows 为 Reveal in File Explorer），文件还有 Open in default app。机器名带 `wsl` 时多出 Copy Windows path，其 Reveal／Open 通过该机器自己的 `wslpath -w` 转换（失败只提示，不复制错误路径；[原因](docs/internals/files-wsl-paths.md)）。Mention 发给该 space 当前查看的 agent，粘贴 `@<相对路径> `，150ms 后恢复原文本剪贴板；非文本剪贴板不动，提示改用复制路径。目录没有默认程序打开项。
+文件／目录右键：Copy path（远程带机器）、Copy relative path、Mention in agent，本机另有 Reveal in Finder（Windows 为 Reveal in File Explorer），文件还有 Open in default app。原生 WSL 或机器名带 `wsl` 的旧连接还有 Copy Windows path。Reveal／Open 在发行版内转换路径后交给 Windows，转换失败会提示（[实现](docs/internals/files-wsl-paths.md)）。Mention 发给该 space 当前查看的 agent，粘贴 `@<相对路径> `，150ms 后恢复原文本剪贴板；非文本剪贴板不动，提示改用复制路径。目录没有默认程序打开项。
 
 ### 可选 Review 页
 
@@ -358,5 +358,6 @@ Git 读取带 `--no-optional-locks -c core.fsmonitor=false`。Spaces 不扫未�
 8. Files 本地/远程、Git/非 Git、文本/Markdown/图/二进制/缺失/失败：只读根、树/搜索/顺序/换行和空态-vs-Retry 正确。切四 space/隐藏回放验证缓存/I/O 有界。每 space 面板/page/maximize/Home 恢复，放大时快捷开关/键盘关闭有效，两页位置/宽/换行独立。
 9. Review scope/base/remotes/commits/groups/reviewed/j/k/Analyze/Unicode/二进制/空/失败：树/diff 同序，无误分析，安全换行，吸顶头不透明、勾选 alpha 正确。
 10. 壁纸三样式、Apply/Cancel/缓存失败重试、Studio/手动导入、Unicode/短横/隐藏名/密集阴影、转换中确认/取消删除：构图/主题/角落控件正确，不改原图、不重复自己的保存，失败 Apply 后取消保留已发布源，删后不复活。
+11. Windows 的 This computer 选中 WSL 发行版时，验证文件浏览与预览、终端路径直达、复制 Windows 路径、资源管理器与默认应用、加载和恢复会话、打开该发行版的开发端口。区分仅大小写不同的 Linux worktree。
 
 通过代码检查不能替代可见/真实输入验证。未试真实点击须说明，只清理本次 demo 创建的资源。

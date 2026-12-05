@@ -216,15 +216,28 @@ function baseButton(view, t, s) {
  *  ref, or the remote one where that's what's picked. */
 export function baseList(view) {
   const query = view.refSearch.value().trim().toLowerCase(), picked = chosenBase(view), head = scopeOf(view).head;
-  const refs = repo(view) ? view.refs ?? [] : [], remotes = refs.filter(ref => ref.remote);
-  const short = (ref) => ref.name.slice(ref.remote.length + 1);
-  const choices = refs.filter(ref => !ref.remote && ref.name !== head).map(local => {
-    const matches = remotes.filter(remote => short(remote) === local.name);
-    const remote = matches.find(m => m.remote === "origin") ?? matches[0] ?? null;
-    return { label: local.name, local: local.name, remote: remote?.name ?? null };
-  });
-  const paired = new Set(choices.map(c => c.remote));
-  choices.push(...remotes.filter(r => !paired.has(r.name)).map(r => ({ label: r.name, local: null, remote: r.name })));
+  const refs = repo(view) ? view.refs ?? [] : [];
+  const remotes = [], remoteByShort = new Map();
+  for (let i = 0; i < refs.length; i++) {
+    const ref = refs[i];
+    if (!ref.remote) continue;
+    remotes.push(ref);
+    const shortName = ref.name.slice(ref.remote.length + 1);
+    const prev = remoteByShort.get(shortName);
+    if (!prev || (ref.remote === "origin" && prev.remote !== "origin")) remoteByShort.set(shortName, ref);
+  }
+  const choices = [], paired = new Set();
+  for (let i = 0; i < refs.length; i++) {
+    const local = refs[i];
+    if (local.remote || local.name === head) continue;
+    const remote = remoteByShort.get(local.name) ?? null;
+    if (remote) paired.add(remote.name);
+    choices.push({ label: local.name, local: local.name, remote: remote?.name ?? null });
+  }
+  for (let i = 0; i < remotes.length; i++) {
+    const r = remotes[i];
+    if (!paired.has(r.name)) choices.push({ label: r.name, local: null, remote: r.name });
+  }
   // The default branch first, as T3's listRefs keeps it on the first page; the rest stay newest first.
   const auto = repo(view), isDefault = (c) => Boolean(auto?.base) && (c.local === auto.base || c.remote === auto.baseRef);
   choices.sort((a, b) => Number(isDefault(b)) - Number(isDefault(a)));

@@ -1,6 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, terminals, agents, run, exec, shared, setShared, home, appHome, settings, notify, theme, layout, window } from "herdr";
+import { spaces, panes, focused, terminals, agents, run, exec, hc, shared, setShared, home, appHome, settings, notify, theme, layout, window } from "herdr";
+import { localWsl, pathForWorkspace } from "./workspace.js";
 
 const TAGS = "t3.sessions.tags";
 const MOD = "mods/t3-sessions";
@@ -25,15 +26,14 @@ function paletteOf(t) {
   };
 }
 
-function agentColorOf(agentKey, t) {
-  const p = paletteOf(t);
+function agentColorOf(agentKey, t, pal = paletteOf(t)) {
   const k = String(agentKey || "").toLowerCase();
-  if (k === "agy" || k === "antigravity") return p.blue;
-  if (k === "codex") return p.green;
-  if (k === "omp") return p.cyan;
-  if (k === "pi") return p.purple;
-  if (k === "cc" || k === "claude") return p.gold;
-  return t.accent || p.blue;
+  if (k === "agy" || k === "antigravity") return pal.blue;
+  if (k === "codex") return pal.green;
+  if (k === "omp") return pal.cyan;
+  if (k === "pi") return pal.purple;
+  if (k === "cc" || k === "claude") return pal.gold;
+  return t.accent || pal.blue;
 }
 
 function groupSessions(list) {
@@ -72,7 +72,7 @@ function isSessionsActive() {
   const find = (node, id) => (node?.id === id ? node : (node?.children ?? []).reduce((hit, c) => hit ?? find(c, id), null));
   const panel = find(root, "panel");
   if (panel && panel.hidden) return false;
-  const body = find(root, "panel-body");
+  const body = find(panel ?? root, "panel-body");
   if (body && body.active && body.active !== "sessions") return false;
   return true;
 }
@@ -170,10 +170,12 @@ function resolveActiveTarget() {
   // If the current tab is a plain shell (no agent running in it), inspect an agent terminal in the same space if one exists
   if (!isKnownAgentKey(appHint) && !curAgent && sp?.tabs) {
     const spaceTabIds = new Set(sp.tabs.map((tb) => tb.id));
+    const agentByAddr = new Map(allAgents.map((a) => [a.address, a]));
+    const termByAddr = new Map(allTerms.map((k) => [k.address, k]));
     for (const p of allPanes) {
       if (!spaceTabIds.has(p.tab) || !p.terminal) continue;
-      const candAgent = allAgents.find((a) => a.address === p.terminal);
-      const candTerm = allTerms.find((k) => k.address === p.terminal);
+      const candAgent = agentByAddr.get(p.terminal);
+      const candTerm = termByAddr.get(p.terminal);
       const candApp = candAgent?.program?.key || p.program?.key || candTerm?.program?.key || p.app || "";
       if (isKnownAgentKey(candApp) || candAgent) {
         termAddr = p.terminal;
@@ -351,15 +353,27 @@ export default class Sessions extends View {
     cx.spawn(async (cx) => {
       try {
         const h = norm(home());
-        const modDir = norm(typeof appHome === "function" ? appHome() : `${h}/.config/herdr-app`) + "/mods/t3-sessions";
         const target = resolveActiveTarget();
         const termAddr = target.termAddr;
         const cwd = target.cwd;
         const appHint = target.appHint || "";
         if (!termAddr) return;
 
-        const res = await exec("node", [`${modDir}/scan-telemetry.cjs`, h, cwd || "", termAddr, appHint]).catch(() => null);
+        const distro = localWsl();
+        const appDir = await pathForWorkspace(appHome());
+        const args = [`${appDir}/${MOD}/scan-telemetry.cjs`, h, cwd || "", termAddr, appHint, appDir, distro || ""];
+        if (distro && !termAddr.startsWith("chat:")) {
+          const result = await hc(["get", termAddr, "--json"]).catch(() => null);
+          let data = null;
+          try { data = JSON.parse(result?.stdout || "null"); } catch {}
+          const { foreground, status, title, turn, cwd: terminalCwd } = data || {};
+          args.push(JSON.stringify({ foreground, status, title, turn, cwd: terminalCwd }));
+        }
+        const res = await exec("node", args).catch(() => null);
         if (res && res.stdout) {
+          if (!this.lastTelemetryRaw) this.lastTelemetryRaw = new Map();
+          if (this.lastTelemetryRaw.get(termAddr) === res.stdout) return;
+          this.lastTelemetryRaw.set(termAddr, res.stdout);
           try {
             const t = JSON.parse(res.stdout);
             if (t) {
@@ -382,23 +396,31 @@ export default class Sessions extends View {
   refreshHistory(cx) {
     if (this.loading) return;
     this.loading = true;
+    const hadData = this.sessions.length > 0;
     cx.spawn(async (cx) => {
+      let notifyNeeded = !hadData;
       try {
         const h = norm(home());
-        const modDir = norm(typeof appHome === "function" ? appHome() : `${h}/.config/herdr-app`) + "/mods/t3-sessions";
-        const res = await exec("node", [`${modDir}/scan-history.cjs`, h]).catch(() => null);
+        const appDir = await pathForWorkspace(appHome());
+        const res = await exec("node", [`${appDir}/${MOD}/scan-history.cjs`, h, localWsl() || ""]).catch(() => null);
         if (res && res.stdout) {
-          const combined = JSON.parse(res.stdout);
-          this.sessions = combined.filter((s) => s.title || s.cwd || s.id).sort((a, b) => b.mtime - a.mtime).slice(0, 300);
-          this.error = null;
+          if (res.stdout !== this.lastHistoryRaw) {
+            this.lastHistoryRaw = res.stdout;
+            const combined = JSON.parse(res.stdout);
+            this.sessions = combined.filter((s) => s.title || s.cwd || s.id).sort((a, b) => b.mtime - a.mtime).slice(0, 300);
+            this.error = null;
+            notifyNeeded = true;
+          }
         } else if (!this.sessions.length) {
           this.error = "Unable to scan session history";
+          notifyNeeded = true;
         }
       } catch (e) {
         this.error = String(e);
+        notifyNeeded = true;
       } finally {
         this.loading = false;
-        cx.notify();
+        if (notifyNeeded) cx.notify();
       }
     });
   }
@@ -407,9 +429,9 @@ export default class Sessions extends View {
     return `${session.agent}:${session.file || session.id}`;
   }
 
-  tagsOf(session) {
-    const all = shared(TAGS) ?? shared("hs.sessions.tags") ?? {};
-    return all[this.keyOf(session)] ?? all[`${session.agent}:${session.id}`] ?? [];
+  tagsOf(session, all = null) {
+    const map = all ?? shared(TAGS) ?? shared("hs.sessions.tags") ?? {};
+    return map[this.keyOf(session)] ?? map[`${session.agent}:${session.id}`] ?? [];
   }
 
   setTags(session, tags, cx) {
@@ -447,9 +469,13 @@ export default class Sessions extends View {
       const um = String(session.file || session.id).match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
       const cleanId = um ? um[1] : String(session.id).replace(/^wsl\//, "");
       const activeMachine = (typeof spaces === "function" ? spaces().find((s) => s.active)?.machine : null) || null;
-      if (activeMachine === "wsl") {
+      const distro = localWsl();
+      if (activeMachine === "wsl" || (distro && !activeMachine && (!session.wslDistro || session.wslDistro.toLowerCase() === distro.toLowerCase()))) {
         argv = ["codex", "resume", cleanId];
         folder = session.cwd || undefined;
+      } else if (distro) {
+        notify({ title: "Cannot resume WSL session in this workspace", body: session.wslDistro || undefined, level: "warning" });
+        return;
       } else {
         argv = ["wsl", ...(session.wslDistro ? ["-d", session.wslDistro] : []), ...(session.cwd ? ["--cd", session.cwd] : []), "codex", "resume", cleanId];
         folder = undefined;
@@ -528,10 +554,10 @@ export default class Sessions extends View {
       .child(div().flex_1().h(1).bg(t.border));
   }
 
-  row(session, rowKey, t, short, root) {
-    const tags = this.tagsOf(session);
+  row(session, rowKey, t, short, root, allTags, pal) {
+    const tags = this.tagsOf(session, allTags);
     const baseAgent = AGENTS[session.agent] || { label: session.agent, icon: "mods/t3-sessions/icons/sparkles.svg" };
-    const agent = { ...baseAgent, color: agentColorOf(session.agent, t) };
+    const agent = { ...baseAgent, color: agentColorOf(session.agent, t, pal) };
     const tagging = this.tagging === this.keyOf(session);
     const away = session.cwd && root && !pathMatches(root, session.cwd);
     const isWsl = String(session.id).startsWith("wsl/") || String(session.cwd).startsWith("/home");
@@ -609,8 +635,7 @@ export default class Sessions extends View {
       .child(div().flex_1().h(1).bg(t.border));
   }
 
-  renderInspector(t, short, root) {
-    const target = resolveActiveTarget();
+  renderInspector(t, short, root, target, pal) {
     const curTermAddr = target.termAddr;
     if (this.lastTermAddr !== curTermAddr) {
       this.lastTermAddr = curTermAddr;
@@ -695,23 +720,25 @@ export default class Sessions extends View {
 
     const remainingTools = Math.max(0, (tel.toolsOk || 0) - (tel.recentTools?.length || 0));
 
-    // Filter tools for tools catalog
-    const usedSet = new Set(tel.usedToolNames || []);
-    const builtins = (tel.builtinNames || []).map((name) => ({ name, type: "builtin" }));
-    const exts = (tel.extNames || []).map((name) => ({ name, type: "ext" }));
+    // Filter tools for tools catalog (only materialize when drawer is expanded)
+    const usedSet = this.toolsOpen ? new Set(tel.usedToolNames || []) : null;
+    const usedCount = usedSet ? usedSet.size : (tel.usedToolNames?.length ? new Set(tel.usedToolNames).size : 0);
     let displayedTools = [];
-    if (this.toolCategory === "all") displayedTools = [...builtins, ...exts];
-    else if (this.toolCategory === "builtin") displayedTools = builtins;
-    else if (this.toolCategory === "ext") displayedTools = exts;
-    else if (this.toolCategory === "used") displayedTools = [...builtins, ...exts].filter((x) => usedSet.has(x.name));
-    else displayedTools = [...builtins, ...exts];
+    if (this.toolsOpen) {
+      const builtins = (tel.builtinNames || []).map((name) => ({ name, type: "builtin" }));
+      const exts = (tel.extNames || []).map((name) => ({ name, type: "ext" }));
+      if (this.toolCategory === "all") displayedTools = [...builtins, ...exts];
+      else if (this.toolCategory === "builtin") displayedTools = builtins;
+      else if (this.toolCategory === "ext") displayedTools = exts;
+      else if (this.toolCategory === "used") displayedTools = [...builtins, ...exts].filter((x) => usedSet.has(x.name));
+      else displayedTools = [...builtins, ...exts];
 
-    if (this.toolFilter) {
-      displayedTools = displayedTools.filter((x) => x.name.toLowerCase().includes(this.toolFilter));
+      if (this.toolFilter) {
+        displayedTools = displayedTools.filter((x) => x.name.toLowerCase().includes(this.toolFilter));
+      }
     }
 
-    const pal = paletteOf(t);
-    const agColor = agentColorOf(tel.agent || curAgent?.agent, t);
+    const agColor = agentColorOf(tel.agent || curAgent?.agent, t, pal);
     const stateColor = isBlocked ? pal.red : isWorking ? pal.gold : t.muted;
     const ctxColor = pct >= 90 ? pal.red : pct >= 80 ? pal.gold : t.accent;
 
@@ -865,15 +892,15 @@ export default class Sessions extends View {
           .on_click((_e, cx) => { this.toolsOpen = !this.toolsOpen; cx.notify(); })
           .child(this.sectionHead("TOOLS & SKILLS", t.muted, "mods/t3-sessions/icons/wrench.svg", t))
           .child(h_flex().gap(6).items_center().flex_none()
-            .child(div().text_size(10.5).font_medium().text_color(t.muted).child(`${tel.totalTools || 52} 项 · 已用 ${usedSet.size || tel.usedToolsCount || 0}`))
+            .child(div().text_size(10.5).font_medium().text_color(t.muted).child(`${tel.totalTools || 52} 项 · 已用 ${usedCount || tel.usedToolsCount || 0}`))
             .child(div().text_size(11).font_medium().text_color(t.muted)
               .child(this.toolsOpen ? "▾ 收起" : "▸ 展开"))))
         .when(this.toolsOpen, (el) => el.child(v_flex().w_full().gap(6).pt(2)
           .child(h_flex().w_full().justify_between().items_center().text_size(10.5)
             .child(div().text_color(t.muted).child(`内置基元 ${tel.builtinTools || 13} · 扩展技能 ${tel.extTools || 39}`))
             .child(h_flex().gap(4).items_center()
-              .child(div().size(5).rounded_full().bg(usedSet.size > 0 ? t.accent : t.dim))
-              .child(div().font_medium().text_color(usedSet.size > 0 ? t.accent : t.dim).child(`已调用 ${usedSet.size || tel.usedToolsCount || 0} 项`))))
+              .child(div().size(5).rounded_full().bg(usedCount > 0 ? t.accent : t.dim))
+              .child(div().font_medium().text_color(usedCount > 0 ? t.accent : t.dim).child(`已调用 ${usedCount || tel.usedToolsCount || 0} 项`))))
           // Search Box
           .child(h_flex().w_full().h(26).px(6).gap(6).items_center().rounded(4).bg(t.background).border(1).border_color(t.border)
             .child(div().text_size(10).text_color(t.dim).child("🔍"))
@@ -959,16 +986,19 @@ export default class Sessions extends View {
             div().pt(1).text_size(10).text_color(t.dim).child(`… 另有 ${remainingTools} 次历史工具调用`))))));
   }
 
-  renderHistory(t, short, root) {
+  renderHistory(t, short, root, pal) {
     // Calculate agent category counts based on current project scope & search query
+    const allTags = shared(TAGS) ?? shared("hs.sessions.tags") ?? {};
     const raw = this.filter.trim();
     const wanted = [...raw.matchAll(/#([^\s#]+)/g)].map((m) => m[1].toLowerCase());
     const q = raw.replace(/#[^\s#]+/g, " ").trim().toLowerCase();
+    const tagOnlyLower = this.tagOnly ? String(this.tagOnly).toLowerCase() : null;
     const scopedList = this.sessions.filter((s) => {
       if (!this.showAll && root && (!s.cwd || !pathMatches(root, s.cwd))) return false;
-      const own = this.tagsOf(s).map((x) => String(x).toLowerCase());
-      if (this.tagOnly && !own.includes(String(this.tagOnly).toLowerCase())) return false;
-      if (wanted.some((tag) => !own.some((x) => x.includes(tag)))) return false;
+      const ownRaw = this.tagsOf(s, allTags);
+      const own = ownRaw.length ? ownRaw.map((x) => String(x).toLowerCase()) : [];
+      if (tagOnlyLower && !own.includes(tagOnlyLower)) return false;
+      if (wanted.length && wanted.some((tag) => !own.some((x) => x.includes(tag)))) return false;
       if (!q) return true;
       return `${s.title} ${own.join(" ")} ${s.cwd}`.toLowerCase().includes(q);
     });
@@ -985,7 +1015,7 @@ export default class Sessions extends View {
     // Collect all popular tags for tag filtering bar
     const tagCounts = new Map();
     for (const s of scopedList) {
-      for (const tag of this.tagsOf(s)) {
+      for (const tag of this.tagsOf(s, allTags)) {
         tagCounts.set(tag, (tagCounts.get(tag) || 0) + 1);
       }
     }
@@ -1088,7 +1118,7 @@ export default class Sessions extends View {
           .children(groups.map((group) =>
             v_flex().w_full().gap(4)
               .child(this.historySectionHeader(group.label, group.items.length, t))
-              .children(group.items.map((s, i) => this.row(s, `${group.id}-${i}`, t, short, root)))
+              .children(group.items.map((s, i) => this.row(s, `${group.id}-${i}`, t, short, root, allTags, pal)))
           ))
       ))
 
@@ -1123,7 +1153,8 @@ export default class Sessions extends View {
   }
 
   render() {
-    const t = theme(), h = norm(home()), root = currentPlace().cwd;
+    const t = theme(), pal = paletteOf(t), h = norm(home());
+    const target = resolveActiveTarget(), root = target.cwd;
     const short = (p) => {
       const np = norm(p);
       return np && h && np.startsWith(h) ? "~" + np.slice(h.length) : p ?? "";
@@ -1147,10 +1178,10 @@ export default class Sessions extends View {
             .child(`History (${this.sessions.length})`)))
         .child(div().flex_1())
         .when(this.viewMode === "inspector", (el) => el.child(
-          h_flex().gap(4).items_center().text_size(10.5).font_medium().text_color(paletteOf(t).green)
-            .child(div().size(6).rounded_full().bg(paletteOf(t).green))
+          h_flex().gap(4).items_center().text_size(10.5).font_medium().text_color(pal.green)
+            .child(div().size(6).rounded_full().bg(pal.green))
             .child("LIVE"))))
 
-      .child(this.viewMode === "inspector" ? this.renderInspector(t, short, root) : this.renderHistory(t, short, root));
+      .child(this.viewMode === "inspector" ? this.renderInspector(t, short, root, target, pal) : this.renderHistory(t, short, root, pal));
   }
 }

@@ -14,17 +14,25 @@ export const RUN = 32;
 /** Where code starts in a row, past the line numbers and sign: notes and placeholders line up with it. */
 export const codeInset = (split) => split ? 52 : 92;
 
+// The BMP, where nearly all code is, a lookup each: a search per character was a third of a big group's wrap.
+const BMP = new Uint8Array(0x10000);
+let ASTRAL_START = 0;
+for (let i = 0; i < STARTS.length; i++) {
+  const start = STARTS[i];
+  if (start < 0x10000) {
+    BMP.fill(WIDTHS[i], start, Math.min(STARTS[i + 1] ?? 0x10000, 0x10000));
+    ASTRAL_START = i;
+  } else break;
+}
+
 /** A code point's columns, as wcwidth counts them from Unicode's tables (vendor/char-width.js): East Asian Wide or Fullwidth
  * 2, a combining mark or a default-ignorable (a zero-width joiner, a variation selector) 0, else 1, a lone surrogate too. */
 export function charWidth(cp) {
   if (cp < 0x10000) return BMP[cp];
-  let lo = 0, hi = STARTS.length - 1;
+  let lo = ASTRAL_START, hi = STARTS.length - 1;
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (STARTS[mid] <= cp) lo = mid; else hi = mid - 1; }
   return WIDTHS[lo];
 }
-// The BMP, where nearly all code is, a lookup each: a search per character was a third of a big group's wrap.
-const BMP = new Uint8Array(0x10000);
-STARTS.forEach((start, i) => { if (start < 0x10000) BMP.fill(WIDTHS[i], start, Math.min(STARTS[i + 1] ?? 0x10000, 0x10000)); });
 // shortcut: by code point, as wcwidth, not by grapheme as string-width: an emoji joined of several counts each, so it wraps
 // early, never late; count by Intl.Segmenter if that shows.
 const textColumns = (text) => {
@@ -50,12 +58,28 @@ const NOT_ASCII = /[^\0-\x9f]/;
  */
 function measure(row) {
   const tokens = row.tokens;
-  row.plain = tokens.every(([text]) => !NOT_ASCII.test(text));
-  if (row.plain) { row.columns = tokens.reduce((n, [text]) => n + textColumns(text), 0); row.wide = 0; return row; }
-  const size = tokens.reduce((n, [text]) => n + text.length * 4, 0) + 1;
-  const narrowTo = new Uint16Array(size), wideTo = new Uint16Array(size);
+  let plain = true, asciiCols = 0;
+  for (let t = 0; t < tokens.length; t++) {
+    const text = tokens[t][0];
+    if (NOT_ASCII.test(text)) { plain = false; break; }
+    asciiCols += text.length;
+    for (let i = text.indexOf("\t"); i >= 0; i = text.indexOf("\t", i + 1)) asciiCols += 3;
+  }
+  row.plain = plain;
+  if (plain) { row.columns = asciiCols; row.wide = 0; return row; }
+  let exactUnits = 0;
+  for (let t = 0; t < tokens.length; t++) {
+    const text = tokens[t][0];
+    for (let i = 0; i < text.length; i++) {
+      const c = text.charCodeAt(i);
+      if (c === 9) exactUnits += 4;
+      else { exactUnits += 1; if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) { const lo = text.charCodeAt(i + 1); if (lo >= 0xdc00 && lo <= 0xdfff) i++; } }
+    }
+  }
+  const narrowTo = new Uint16Array(exactUnits + 1), wideTo = new Uint16Array(exactUnits + 1);
   let at = 0, narrow = 0, wide = 0, prev = 0;
-  for (const [text] of tokens) {
+  for (let t = 0; t < tokens.length; t++) {
+    const text = tokens[t][0];
     for (let i = 0; i < text.length; i++) {
       const c = text.charCodeAt(i);
       if (c === 9) { for (let k = 0; k < 4; k++) { narrowTo[++at] = ++narrow; wideTo[at] = wide; } prev = c; continue; }
@@ -118,19 +142,49 @@ export function wrapRow(row, cols, wide = 2) {
   // By code points, cut only where a line breaks: in a render, a group's first build cut ~185k characters, each a string and a
   // regex test, in ~38ms of Herdr's ~50. Widths as measure() counts them; a pair is never split, nor a line broken before a
   // zero-width mark or a joined character. A row that fits is as it is.
-  const fits = span(row, wide) <= cols, lines = [[]];
+  const fits = span(row, wide) <= cols;
+  let curLine = [];
+  const lines = [curLine];
+  const tokens = row.tokens;
+  if (fits) {
+    for (let t = 0; t < tokens.length; t++) {
+      const token = tokens[t][0], color = tokens[t][1];
+      const text = token.indexOf("\t") >= 0 ? token.replaceAll("\t", "    ") : token;
+      if (text) curLine.push([text, color]);
+    }
+    row.wrapAt = cols; row.wrapWide = wide; row.wrapped = lines;
+    return lines;
+  }
+  if (row.plain) {
+    let col = 0;
+    for (let t = 0; t < tokens.length; t++) {
+      const token = tokens[t][0], color = tokens[t][1];
+      const text = token.indexOf("\t") >= 0 ? token.replaceAll("\t", "    ") : token;
+      let start = 0;
+      const tLen = text.length;
+      while (start < tLen) {
+        if (col >= cols) { curLine = []; lines.push(curLine); col = 0; }
+        const take = Math.min(tLen - start, cols - col);
+        curLine.push([start === 0 && take === tLen ? text : text.slice(start, start + take), color]);
+        start += take;
+        col += take;
+      }
+    }
+    row.wrapAt = cols; row.wrapWide = wide; row.wrapped = lines;
+    return lines;
+  }
   let narrow = 0, wides = 0, prev = 0;
-  for (const [token, color] of row.tokens) {
-    const text = token.replaceAll("\t", "    ");
-    if (fits) { if (text) lines[0].push([text, color]); continue; }
+  for (let t = 0; t < tokens.length; t++) {
+    const token = tokens[t][0], color = tokens[t][1];
+    const text = token.indexOf("\t") >= 0 ? token.replaceAll("\t", "    ") : token;
     let start = 0;
     for (let i = 0; i < text.length;) {
       const c = text.charCodeAt(i), cp = c < 0xd800 ? c : text.codePointAt(i), w = prev === 0x200d ? 0 : cp < 0xa0 ? 1 : charWidth(cp);
       const dn = w === 2 ? 0 : w, dw = w === 2 ? 1 : 0;
-      if ((narrow || wides) && (narrow + dn) + wide * (wides + dw) > cols) { if (i > start) lines.at(-1).push([text.slice(start, i), color]); lines.push([]); start = i; narrow = wides = 0; }
+      if ((narrow || wides) && (narrow + dn) + wide * (wides + dw) > cols) { if (i > start) curLine.push([text.slice(start, i), color]); curLine = []; lines.push(curLine); start = i; narrow = wides = 0; }
       narrow += dn; wides += dw; prev = cp; i += cp > 0xffff ? 2 : 1;
     }
-    if (text.length > start) lines.at(-1).push([text.slice(start), color]);
+    if (text.length > start) curLine.push([start === 0 ? text : text.slice(start), color]);
   }
   row.wrapAt = cols; row.wrapWide = wide; row.wrapped = lines;
   return lines;
@@ -239,22 +293,38 @@ export const groupFiles = (group) => [...group.files, ...group.children.flatMap(
  * Returns the items with their heights, as `v_virtual_list` takes them. `parts` keeps each file's items from the last
  * build, reused while what they're drawn from holds: a batch of rows or a fold rebuilds its files, not a group of thousands.
  */
-export function buildItems(review, group, { collapsed, full, split, width, wrap = null, parts = new Map() }) {
-  const items = [], byPath = new Map(review.files.map(file => [file.path, file]));
-  const notesOf = (g, path) => [g, ...g.children].flatMap(x => x.notes[path] ?? []);
+export function buildItems(review, group, { collapsed, full, split, width, wrap = null, parts = new Map(), byPath: givenByPath = null }) {
+  const items = [];
+  const byPath = givenByPath ?? new Map(review.files.map(file => [file.path, file]));
+  // Index notes once over only the paths that actually have notes (O(notes) instead of O(files * children)).
+  const notesByPath = new Map();
+  const collectNotes = (src) => {
+    if (!src) return;
+    for (const p of Object.keys(src)) {
+      const arr = src[p];
+      if (!arr || !arr.length) continue;
+      let dst = notesByPath.get(p);
+      if (!dst) { dst = []; notesByPath.set(p, dst); }
+      for (let i = 0; i < arr.length; i++) dst.push(arr[i]);
+    }
+  };
+  collectNotes(group.notes);
+  for (let i = 0; i < group.children.length; i++) collectNotes(group.children[i].notes);
+  const EMPTY_NOTES = [];
+  const wrapKey = wrap ? `${wrap.row}:${wrap.pair}:${wrap.solo}:${wrap.wide}` : null;
   const addFile = (path) => {
     const file = byPath.get(path);
     if (!file) return;
     items.push({ key: `f:${path}`, kind: "file", file, size: FILE, path });
     if (collapsed.has(path)) return;
-    const notes = notesOf(group, path), whole = full.get(path), hunks = file.hunks;
+    const notes = notesByPath.get(path) ?? EMPTY_NOTES, whole = full.get(path), hunks = file.hunks;
     // What its items show: rows arriving, a page more (a hunk added, or the last one's rows), a whole file, its notes (and
     // the width they wrap at), the mode. A read's new file objects carry the rows already shown.
     const stamp = [hunks, hunks?.length, hunks?.at(-1)?.rows, file.clipped, file.stuck, file.status, file.isBinary, file.truncated,
-      whole, whole?.rows, whole?.truncated, whole?.stuck, split, notes.length ? `${width}:${JSON.stringify(notes)}` : "", wrap && `${wrap.row}:${wrap.pair}:${wrap.solo}:${wrap.wide}`];
+      whole, whole?.rows, whole?.truncated, whole?.stuck, split, notes.length ? `${width}:${JSON.stringify(notes)}` : "", wrapKey];
     let part = parts.get(path);
     if (!part || stamp.some((value, i) => value !== part.stamp[i])) parts.set(path, part = { stamp, items: fileItems(path, file, notes, whole, split, width, wrap) });
-    for (const item of part.items) items.push(item);
+    for (let i = 0; i < part.items.length; i++) items.push(part.items[i]);
   };
   for (const path of group.files) addFile(path);
   for (const child of group.children) {

@@ -56,37 +56,60 @@ const PRIMITIVES = new Set([
   "uint64", "float32", "float64", "byte", "rune", "error", "size_t",
 ]);
 
+const EXT_LANG = new Map([
+  ["js", "js"], ["jsx", "js"], ["mjs", "js"], ["cjs", "js"], ["ts", "js"], ["tsx", "js"], ["mts", "js"], ["cts", "js"],
+  ["json", "json"], ["jsonc", "json"],
+  ["py", "py"], ["pyi", "py"], ["rb", "py"], ["pl", "py"],
+  ["sh", "sh"], ["bash", "sh"], ["zsh", "sh"], ["fish", "sh"], ["ps1", "sh"], ["psm1", "sh"], ["psd1", "sh"], ["env", "sh"], ["conf", "sh"], ["ini", "sh"], ["toml", "sh"], ["cfg", "sh"],
+  ["yml", "yaml"], ["yaml", "yaml"],
+  ["rs", "clang"], ["go", "clang"], ["c", "clang"], ["h", "clang"], ["cc", "clang"], ["cpp", "clang"], ["cxx", "clang"], ["hpp", "clang"],
+  ["java", "clang"], ["kt", "clang"], ["kts", "clang"], ["swift", "clang"], ["cs", "clang"], ["dart", "clang"], ["zig", "clang"], ["php", "clang"],
+  ["html", "html"], ["htm", "html"], ["xml", "html"], ["svg", "html"], ["vue", "html"], ["svelte", "html"],
+  ["css", "css"], ["scss", "css"], ["sass", "css"], ["less", "css"],
+  ["md", "md"], ["mdx", "md"], ["markdown", "md"],
+  ["sql", "sql"],
+]);
+
 /** Detect language family from a repository-relative path or filename. */
 export function languageFromPath(filePath) {
-  const name = String(filePath || "").split(/[\\/]/).pop().toLowerCase();
+  if (!filePath) return "plain";
+  const s = String(filePath);
+  const a = s.lastIndexOf("/"), b = s.lastIndexOf("\\");
+  const at = a > b ? a : b;
+  const name = (at >= 0 ? s.slice(at + 1) : s).toLowerCase();
   if (!name) return "plain";
   if (name === "dockerfile" || name.startsWith("dockerfile.") || name === "makefile") return "sh";
   const dot = name.lastIndexOf(".");
-  const ext = dot >= 0 ? name.slice(dot + 1) : "";
-  if (["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"].includes(ext)) return "js";
-  if (["json", "jsonc"].includes(ext)) return "json";
-  if (["py", "pyi", "rb", "pl"].includes(ext)) return "py";
-  if (["sh", "bash", "zsh", "fish", "ps1", "psm1", "psd1", "env", "conf", "ini", "toml", "cfg"].includes(ext)) return "sh";
-  if (["yml", "yaml"].includes(ext)) return "yaml";
-  if (["rs", "go", "c", "h", "cc", "cpp", "cxx", "hpp", "java", "kt", "kts", "swift", "cs", "dart", "zig", "php"].includes(ext)) return "clang";
-  if (["html", "htm", "xml", "svg", "vue", "svelte"].includes(ext)) return "html";
-  if (["css", "scss", "sass", "less"].includes(ext)) return "css";
-  if (["md", "mdx", "markdown"].includes(ext)) return "md";
-  if (ext === "sql") return "sql";
-  return "plain";
+  if (dot < 0) return "plain";
+  return EXT_LANG.get(name.slice(dot + 1)) ?? "plain";
 }
 
+const HEX_RGB_RE = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i;
+const LIGHT_HEX_CACHE = new Map();
 function isLightHex(hex) {
-  const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i.exec(String(hex || ""));
-  if (!m) return false;
-  const r = parseInt(m[1], 16), g = parseInt(m[2], 16), b = parseInt(m[3], 16);
-  return (0.299 * r + 0.587 * g + 0.114 * b) > 140;
+  const key = String(hex || "");
+  let hit = LIGHT_HEX_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const m = HEX_RGB_RE.exec(key);
+  if (!m) hit = false;
+  else {
+    const r = parseInt(m[1], 16), g = parseInt(m[2], 16), b = parseInt(m[3], 16);
+    hit = (0.299 * r + 0.587 * g + 0.114 * b) > 140;
+  }
+  if (LIGHT_HEX_CACHE.size > 64) LIGHT_HEX_CACHE.clear();
+  LIGHT_HEX_CACHE.set(key, hit);
+  return hit;
 }
 
+const PALETTE_CACHE = new WeakMap();
 /** Resolve theme tokens into a crisp, WCAG-friendly syntax palette for both dark and light themes. */
 export function syntaxPalette(t) {
+  if (t && typeof t === "object") {
+    const cached = PALETTE_CACHE.get(t);
+    if (cached && cached.bg === t.background && cached.fg === t.foreground && cached.a4 === t.ansi4 && cached.a12 === t.ansi12) return cached.pal;
+  }
   const light = isLightHex(t?.background);
-  return {
+  const pal = {
     plain: t?.foreground || "#d4d4d4",
     keyword: t?.ansi5 || t?.accent || "#a292a3",
     string: t?.ansi2 || "#8a9a7b",
@@ -98,6 +121,8 @@ export function syntaxPalette(t) {
     constant: t?.ansi6 || t?.ansi14 || "#8ea4a2",
     tag: t?.ansi6 || t?.ansi4 || "#8ea4a2",
   };
+  if (t && typeof t === "object") PALETTE_CACHE.set(t, { bg: t.background, fg: t.foreground, a4: t.ansi4, a12: t.ansi12, pal });
+  return pal;
 }
 
 function pushToken(out, text, kind) {
@@ -115,52 +140,76 @@ function pushToken(out, text, kind) {
 
 function readString(line, start, quote) {
   let i = start + 1;
-  while (i < line.length) {
-    if (line[i] === "\\" && i + 1 < line.length) { i += 2; continue; }
-    if (line[i] === quote) return { end: i + 1, closed: true };
+  const len = line.length;
+  const qCode = quote.charCodeAt(0);
+  while (i < len) {
+    const c = line.charCodeAt(i);
+    if (c === 92 && i + 1 < len) { i += 2; continue; } // '\\'
+    if (c === qCode) return { end: i + 1, closed: true };
     i++;
   }
-  return { end: line.length, closed: false };
+  return { end: len, closed: false };
 }
 
+const MD_FENCE_RE = /^\s*```/;
+const MD_HEAD_RE = /^\s*#{1,6}\s/;
+const MD_QUOTE_RE = /^\s*>\s?/;
+const MD_BOLD_Y = /\*\*[^*]+\*\*/y;
+const MD_LINK_Y = /\[[^\]]+\]\([^)]+\)/y;
+
 function tokenizeMarkdown(line, state) {
-  if (/^\s*```/.test(line)) {
+  if (MD_FENCE_RE.test(line)) {
     return { tokens: [[line, "type"]], state: state === "fence" ? null : "fence" };
   }
   if (state === "fence") return { tokens: [[line, "string"]], state: "fence" };
-  if (/^\s*#{1,6}\s/.test(line)) return { tokens: [[line, "keyword"]], state: null };
-  if (/^\s*>\s?/.test(line)) return { tokens: [[line, "comment"]], state: null };
+  if (MD_HEAD_RE.test(line)) return { tokens: [[line, "keyword"]], state: null };
+  if (MD_QUOTE_RE.test(line)) return { tokens: [[line, "comment"]], state: null };
   const out = [];
-  let i = 0;
-  while (i < line.length) {
-    if (line[i] === "`") {
+  const len = line.length;
+  let i = 0, plainStart = 0;
+  const flushPlain = () => { if (i > plainStart) { pushToken(out, line.slice(plainStart, i), "plain"); plainStart = i; } };
+  while (i < len) {
+    const c = line.charCodeAt(i);
+    if (c === 96) { // '`'
       const end = line.indexOf("`", i + 1);
       if (end > i) {
+        flushPlain();
         pushToken(out, line.slice(i, end + 1), "string");
-        i = end + 1;
+        i = end + 1; plainStart = i;
+        continue;
+      }
+    } else if (c === 42 && line.charCodeAt(i + 1) === 42) { // '**'
+      MD_BOLD_Y.lastIndex = i;
+      const bold = MD_BOLD_Y.exec(line);
+      if (bold) {
+        flushPlain();
+        pushToken(out, bold[0], "type");
+        i += bold[0].length; plainStart = i;
+        continue;
+      }
+    } else if (c === 91) { // '['
+      MD_LINK_Y.lastIndex = i;
+      const link = MD_LINK_Y.exec(line);
+      if (link) {
+        flushPlain();
+        pushToken(out, link[0], "function");
+        i += link[0].length; plainStart = i;
         continue;
       }
     }
-    const bold = /^\*\*[^*]+\*\*/.exec(line.slice(i));
-    if (bold) {
-      pushToken(out, bold[0], "type");
-      i += bold[0].length;
-      continue;
-    }
-    const link = /^\[[^\]]+\]\([^)]+\)/.exec(line.slice(i));
-    if (link) {
-      pushToken(out, link[0], "function");
-      i += link[0].length;
-      continue;
-    }
-    pushToken(out, line[i], "plain");
     i++;
   }
+  flushPlain();
   return { tokens: out, state: null };
 }
 
+const HTML_TAG_Y = /<\/?[A-Za-z_][\w:-]*/y;
+const HTML_ATTR_Y = /([A-Za-z_:@-][\w:.-]*)(?==)/y;
+const isHtmlAttrStart = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 58 || c === 64 || c === 45;
+
 function tokenizeMarkup(line, state) {
   const out = [];
+  const len = line.length;
   let i = 0;
   let nextState = state;
   if (nextState === "html-comment") {
@@ -170,48 +219,59 @@ function tokenizeMarkup(line, state) {
     i = end + 3;
     nextState = null;
   }
-  while (i < line.length) {
-    if (line.startsWith("<!--", i)) {
-      const end = line.indexOf("-->", i + 4);
-      if (end < 0) {
-        pushToken(out, line.slice(i), "comment");
-        return { tokens: out, state: "html-comment" };
+  let plainStart = i;
+  const flushPlain = () => { if (i > plainStart) { pushToken(out, line.slice(plainStart, i), "plain"); plainStart = i; } };
+  while (i < len) {
+    const c = line.charCodeAt(i);
+    if (c === 60) { // '<'
+      if (line.startsWith("<!--", i)) {
+        flushPlain();
+        const end = line.indexOf("-->", i + 4);
+        if (end < 0) {
+          pushToken(out, line.slice(i), "comment");
+          return { tokens: out, state: "html-comment" };
+        }
+        pushToken(out, line.slice(i, end + 3), "comment");
+        i = end + 3; plainStart = i;
+        continue;
       }
-      pushToken(out, line.slice(i, end + 3), "comment");
-      i = end + 3;
-      continue;
-    }
-    if (line[i] === "<") {
-      const tagM = /^<\/?[A-Za-z_][\w:-]*/.exec(line.slice(i));
+      HTML_TAG_Y.lastIndex = i;
+      const tagM = HTML_TAG_Y.exec(line);
       if (tagM) {
+        flushPlain();
         pushToken(out, tagM[0], "tag");
-        i += tagM[0].length;
+        i += tagM[0].length; plainStart = i;
+        continue;
+      }
+    } else if (c === 34 || c === 39) { // '"' or "'"
+      flushPlain();
+      const { end } = readString(line, i, line[i]);
+      pushToken(out, line.slice(i, end), "string");
+      i = end; plainStart = i;
+      continue;
+    } else if (isHtmlAttrStart(c)) {
+      HTML_ATTR_Y.lastIndex = i;
+      const attrM = HTML_ATTR_Y.exec(line);
+      if (attrM) {
+        flushPlain();
+        pushToken(out, attrM[1], "type");
+        i += attrM[1].length; plainStart = i;
         continue;
       }
     }
-    if (line[i] === '"' || line[i] === "'") {
-      const { end } = readString(line, i, line[i]);
-      pushToken(out, line.slice(i, end), "string");
-      i = end;
-      continue;
-    }
-    const attrM = /^([A-Za-z_:@-][\w:.-]*)(?==)/.exec(line.slice(i));
-    if (attrM) {
-      pushToken(out, attrM[1], "type");
-      i += attrM[1].length;
-      continue;
-    }
-    pushToken(out, line[i], "plain");
     i++;
   }
+  flushPlain();
   return { tokens: out, state: nextState };
 }
+
+const YAML_KEY_RE = /^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+)(\s*:)(.*)$/;
 
 function tokenizeYaml(line) {
   const out = [];
   const trimmed = line.trimStart();
   if (trimmed.startsWith("#")) return { tokens: [[line, "comment"]], state: null };
-  const keyM = /^(\s*(?:-\s+)?)([A-Za-z0-9_.-]+)(\s*:)(.*)$/.exec(line);
+  const keyM = YAML_KEY_RE.exec(line);
   if (keyM) {
     if (keyM[1]) pushToken(out, keyM[1], "plain");
     pushToken(out, keyM[2], "type");
@@ -225,8 +285,14 @@ function tokenizeYaml(line) {
   return tokenizeCode(line, "sh", null);
 }
 
+const CSS_HEX_Y = /#[0-9a-fA-F]{3,8}\b/y;
+const CSS_NUM_Y = /\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|s|ms|deg)?\b/y;
+const CSS_PROP_Y = /([a-z-]+)(?=\s*:)/y;
+const CSS_AT_Y = /@[a-z-]+/y;
+
 function tokenizeCss(line, state) {
   const out = [];
+  const len = line.length;
   let i = 0;
   let nextState = state;
   if (nextState === "block-comment") {
@@ -236,55 +302,91 @@ function tokenizeCss(line, state) {
     i = end + 2;
     nextState = null;
   }
-  while (i < line.length) {
-    if (line.startsWith("/*", i)) {
+  let plainStart = i;
+  const flushPlain = () => { if (i > plainStart) { pushToken(out, line.slice(plainStart, i), "plain"); plainStart = i; } };
+  while (i < len) {
+    const c = line.charCodeAt(i);
+    if (c === 47 && line.charCodeAt(i + 1) === 42) { // '/*'
+      flushPlain();
       const end = line.indexOf("*/", i + 2);
       if (end < 0) {
         pushToken(out, line.slice(i), "comment");
         return { tokens: out, state: "block-comment" };
       }
       pushToken(out, line.slice(i, end + 2), "comment");
-      i = end + 2;
+      i = end + 2; plainStart = i;
       continue;
     }
-    if (line[i] === '"' || line[i] === "'") {
+    if (c === 34 || c === 39) { // '"' or "'"
+      flushPlain();
       const { end } = readString(line, i, line[i]);
       pushToken(out, line.slice(i, end), "string");
-      i = end;
+      i = end; plainStart = i;
       continue;
     }
-    const hex = /^#[0-9a-fA-F]{3,8}\b/.exec(line.slice(i));
-    if (hex) {
-      pushToken(out, hex[0], "constant");
-      i += hex[0].length;
-      continue;
+    if (c === 35) { // '#'
+      CSS_HEX_Y.lastIndex = i;
+      const hex = CSS_HEX_Y.exec(line);
+      if (hex) {
+        flushPlain();
+        pushToken(out, hex[0], "constant");
+        i += hex[0].length; plainStart = i;
+        continue;
+      }
+    } else if (c >= 48 && c <= 57) { // '0'..'9'
+      CSS_NUM_Y.lastIndex = i;
+      const num = CSS_NUM_Y.exec(line);
+      if (num) {
+        flushPlain();
+        pushToken(out, num[0], "number");
+        i += num[0].length; plainStart = i;
+        continue;
+      }
+    } else if ((c >= 97 && c <= 122) || c === 45) { // 'a'..'z' or '-'
+      CSS_PROP_Y.lastIndex = i;
+      const prop = CSS_PROP_Y.exec(line);
+      if (prop) {
+        flushPlain();
+        pushToken(out, prop[1], "type");
+        i += prop[1].length; plainStart = i;
+        continue;
+      }
+    } else if (c === 64) { // '@'
+      CSS_AT_Y.lastIndex = i;
+      const atRule = CSS_AT_Y.exec(line);
+      if (atRule) {
+        flushPlain();
+        pushToken(out, atRule[0], "keyword");
+        i += atRule[0].length; plainStart = i;
+        continue;
+      }
     }
-    const num = /^\d+(?:\.\d+)?(?:px|rem|em|%|vh|vw|s|ms|deg)?\b/.exec(line.slice(i));
-    if (num) {
-      pushToken(out, num[0], "number");
-      i += num[0].length;
-      continue;
-    }
-    const prop = /^([a-z-]+)(?=\s*:)/.exec(line.slice(i));
-    if (prop) {
-      pushToken(out, prop[1], "type");
-      i += prop[1].length;
-      continue;
-    }
-    const atRule = /^@[a-z-]+/.exec(line.slice(i));
-    if (atRule) {
-      pushToken(out, atRule[0], "keyword");
-      i += atRule[0].length;
-      continue;
-    }
-    pushToken(out, line[i], "plain");
     i++;
   }
+  flushPlain();
   return { tokens: out, state: nextState };
+}
+
+const isIdentStart = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
+const isIdentPart = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+const JSON_COLON_Y = /\s*:/y;
+const SH_VAR_Y = /\$(?:\{[^}]+\}|[A-Za-z_]\w*|\d+|\?)/y;
+const DECORATOR_Y = /@[A-Za-z_]\w*/y;
+const NUM_Y = /(?:0x[0-9a-fA-F_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/y;
+
+function classifyUpperWord(word) {
+  let hasLower = false;
+  for (let k = 1; k < word.length; k++) {
+    const c = word.charCodeAt(k);
+    if (c >= 97 && c <= 122) hasLower = true;
+    else if (!((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95)) return "plain";
+  }
+  return hasLower ? "type" : "constant";
 }
 
 function tokenizeCode(line, lang, state) {
   const out = [];
+  const len = line.length;
   const isHashComment = lang === "py" || lang === "sh" || lang === "yaml";
   const isSlashComment = lang === "js" || lang === "clang" || lang === "json";
   const isSql = lang === "sql";
@@ -320,113 +422,140 @@ function tokenizeCode(line, lang, state) {
     nextState = null;
   }
 
-  while (i < line.length) {
-    const ch = line[i];
+  let plainStart = i;
+  const flushPlain = () => { if (i > plainStart) { pushToken(out, line.slice(plainStart, i), "plain"); plainStart = i; } };
+
+  while (i < len) {
+    const c = line.charCodeAt(i);
 
     // Comments
-    if (isSlashComment && ch === "/" && line[i + 1] === "/") {
-      pushToken(out, line.slice(i), "comment");
-      break;
-    }
-    if ((isSlashComment || isSql) && ch === "/" && line[i + 1] === "*") {
-      const end = line.indexOf("*/", i + 2);
-      if (end < 0) {
+    if (c === 47) { // '/'
+      const c1 = line.charCodeAt(i + 1);
+      if (isSlashComment && c1 === 47) {
+        flushPlain();
         pushToken(out, line.slice(i), "comment");
-        return { tokens: out, state: "block-comment" };
+        plainStart = len;
+        break;
       }
-      pushToken(out, line.slice(i, end + 2), "comment");
-      i = end + 2;
-      continue;
-    }
-    if (isHashComment && ch === "#") {
+      if ((isSlashComment || isSql) && c1 === 42) {
+        flushPlain();
+        const end = line.indexOf("*/", i + 2);
+        if (end < 0) {
+          pushToken(out, line.slice(i), "comment");
+          return { tokens: out, state: "block-comment" };
+        }
+        pushToken(out, line.slice(i, end + 2), "comment");
+        i = end + 2; plainStart = i;
+        continue;
+      }
+    } else if (c === 35 && isHashComment) { // '#'
+      flushPlain();
       pushToken(out, line.slice(i), "comment");
+      plainStart = len;
       break;
-    }
-    if (isSql && ch === "-" && line[i + 1] === "-") {
+    } else if (c === 45 && isSql && line.charCodeAt(i + 1) === 45) { // '--'
+      flushPlain();
       pushToken(out, line.slice(i), "comment");
+      plainStart = len;
       break;
     }
 
     // Python triple-quoted multi-line strings
-    if (lang === "py" && (line.startsWith('"""', i) || line.startsWith("'''", i))) {
-      const delim = line.slice(i, i + 3);
+    if (lang === "py" && (c === 34 || c === 39) && line.charCodeAt(i + 1) === c && line.charCodeAt(i + 2) === c) {
+      flushPlain();
+      const delim = c === 34 ? '"""' : "'''";
       const end = line.indexOf(delim, i + 3);
       if (end < 0) {
         pushToken(out, line.slice(i), "string");
-        return { tokens: out, state: delim === '"""' ? "py-triple-dq" : "py-triple-sq" };
+        return { tokens: out, state: c === 34 ? "py-triple-dq" : "py-triple-sq" };
       }
       pushToken(out, line.slice(i, end + 3), "string");
-      i = end + 3;
+      i = end + 3; plainStart = i;
       continue;
     }
 
     // Strings (including JS template literals and JSON keys `"foo":`)
-    if (ch === '"' || ch === "'" || (ch === "`" && (lang === "js" || lang === "sh"))) {
-      const { end, closed } = readString(line, i, ch);
+    if (c === 34 || c === 39 || (c === 96 && (lang === "js" || lang === "sh"))) {
+      flushPlain();
+      const { end, closed } = readString(line, i, line[i]);
       const slice = line.slice(i, end);
-      const isJsonKey = lang === "json" && ch === '"' && /^\s*:/.test(line.slice(end));
+      let isJsonKey = false;
+      if (lang === "json" && c === 34) {
+        JSON_COLON_Y.lastIndex = end;
+        isJsonKey = JSON_COLON_Y.test(line);
+      }
       pushToken(out, slice, isJsonKey ? "type" : "string");
-      if (!closed && ch === "`" && lang === "js") return { tokens: out, state: "template" };
-      i = end;
+      if (!closed && c === 96 && lang === "js") return { tokens: out, state: "template" };
+      i = end; plainStart = i;
       continue;
     }
 
     // Shell / PowerShell variables ($FOO, ${BAR})
-    if (lang === "sh" && ch === "$") {
-      const vm = /^\$(?:\{[^}]+\}|[A-Za-z_]\w*|\d+|\?)/.exec(line.slice(i));
+    if (c === 36 && lang === "sh") {
+      SH_VAR_Y.lastIndex = i;
+      const vm = SH_VAR_Y.exec(line);
       if (vm) {
+        flushPlain();
         pushToken(out, vm[0], "constant");
-        i += vm[0].length;
+        i += vm[0].length; plainStart = i;
         continue;
       }
     }
 
     // Decorators / annotations (@foo)
-    if ((lang === "js" || lang === "py" || lang === "clang") && ch === "@") {
-      const dm = /^@[A-Za-z_]\w*/.exec(line.slice(i));
+    if (c === 64 && (lang === "js" || lang === "py" || lang === "clang")) {
+      DECORATOR_Y.lastIndex = i;
+      const dm = DECORATOR_Y.exec(line);
       if (dm) {
+        flushPlain();
         pushToken(out, dm[0], "type");
-        i += dm[0].length;
+        i += dm[0].length; plainStart = i;
         continue;
       }
     }
 
     // Numbers
-    if (ch >= "0" && ch <= "9" && (i === 0 || !/[A-Za-z0-9_$]/.test(line[i - 1]))) {
-      const nm = /^(?:0x[0-9a-fA-F_]+|0b[01_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)/.exec(line.slice(i));
+    if (c >= 48 && c <= 57 && (i === 0 || !isIdentPart(line.charCodeAt(i - 1)))) {
+      NUM_Y.lastIndex = i;
+      const nm = NUM_Y.exec(line);
       if (nm) {
+        flushPlain();
         pushToken(out, nm[0], "number");
-        i += nm[0].length;
+        i += nm[0].length; plainStart = i;
         continue;
       }
     }
 
     // Identifiers, keywords, functions, types, constants
-    if (/[A-Za-z_$]/.test(ch)) {
+    if (isIdentStart(c)) {
       let j = i + 1;
-      while (j < line.length && /[A-Za-z0-9_$]/.test(line[j])) j++;
+      while (j < len && isIdentPart(line.charCodeAt(j))) j++;
       const word = line.slice(i, j);
       let kind = "plain";
       if (kwSet && (isSql ? kwSet.has(word.toLowerCase()) : kwSet.has(word))) kind = "keyword";
       else if (CONSTANTS.has(word)) kind = "constant";
       else if (PRIMITIVES.has(word)) kind = "type";
-      else if (line[j] === "(") kind = "function";
-      else if (/^[A-Z][A-Za-z0-9_]*$/.test(word) && word.length > 1) kind = /^[A-Z0-9_]+$/.test(word) ? "constant" : "type";
-      pushToken(out, word, kind);
+      else if (line.charCodeAt(j) === 40) kind = "function"; // '('
+      else if (c >= 65 && c <= 90 && word.length > 1) kind = classifyUpperWord(word);
+      if (kind !== "plain") {
+        flushPlain();
+        pushToken(out, word, kind);
+        plainStart = j;
+      }
       i = j;
       continue;
     }
 
-    pushToken(out, ch, "plain");
     i++;
   }
+  flushPlain();
   return { tokens: out, state: nextState };
 }
 
 /** Stateful tokenizer returning `{ tokens, state }` for multi-line constructs. */
 export function tokenizeLineStateful(text, lang = "plain", state = null) {
   if (!text) return { tokens: [[" ", "plain"]], state };
-  const expanded = text.replaceAll("\t", "    ");
+  const expanded = text.indexOf("\t") >= 0 ? text.replaceAll("\t", "    ") : text;
   if (lang === "plain" || expanded.length > MAX_LINE_LEN) return { tokens: [[expanded, "plain"]], state: null };
   if (lang === "md") return tokenizeMarkdown(expanded, state);
   if (lang === "html") return tokenizeMarkup(expanded, state);
@@ -468,48 +597,64 @@ export function lineChangeRange(a, b) {
  * Returns `Array<[text, kind, emph]>`.
  */
 export function buildSpans(tokens, highlightRange = null) {
-  const split = [];
-  let pos = 0;
   const hasHi = Array.isArray(highlightRange) && highlightRange[1] > highlightRange[0];
-  const [h0, h1] = hasHi ? highlightRange : [-1, -1];
-
-  for (const [raw, kind] of tokens) {
-    const text = raw.replaceAll("\t", "    ");
-    const nextPos = pos + text.length;
-    if (!hasHi || nextPos <= h0 || pos >= h1) {
-      split.push([text, kind, false]);
-    } else {
-      const s0 = Math.max(0, h0 - pos);
-      const s1 = Math.min(text.length, h1 - pos);
-      if (s0 > 0) split.push([text.slice(0, s0), kind, false]);
-      if (s1 > s0) split.push([text.slice(s0, s1), kind, true]);
-      if (s1 < text.length) split.push([text.slice(s1), kind, false]);
-    }
-    pos = nextPos;
-  }
-
   const out = [];
   let carry = "";
-  for (const [text, kind, emph] of split) {
-    if (emph) {
-      if (carry) {
-        const last = out[out.length - 1];
-        if (last && !last[2]) last[0] += carry;
-        else out.push([carry, "plain", false]);
-        carry = "";
-      }
-      const last = out[out.length - 1];
-      if (last && last[1] === kind && last[2] === true) last[0] += text;
-      else out.push([text, kind, true]);
-      continue;
+
+  const pushPlain = (text, kind) => {
+    const merged = carry ? carry + text : text;
+    const mLen = merged.length;
+    let body = merged;
+    if (mLen > 0 && merged.charCodeAt(mLen - 1) <= 32) {
+      body = merged.trimEnd();
+      carry = merged.slice(body.length);
+    } else {
+      carry = "";
     }
-    const merged = carry + text;
-    const body = merged.trimEnd();
-    carry = merged.slice(body.length);
-    if (!body) continue;
+    if (!body) return;
     const last = out[out.length - 1];
     if (last && last[1] === kind && last[2] === false) last[0] += body;
     else out.push([body, kind, false]);
+  };
+
+  if (!hasHi) {
+    for (let i = 0; i < tokens.length; i++) {
+      const raw = tokens[i][0], kind = tokens[i][1];
+      const text = raw.indexOf("\t") >= 0 ? raw.replaceAll("\t", "    ") : raw;
+      pushPlain(text, kind);
+    }
+    if (carry && !out.length) out.push([carry, "plain", false]);
+    return out;
+  }
+
+  const h0 = highlightRange[0], h1 = highlightRange[1];
+  let pos = 0;
+  const pushEmph = (text, kind) => {
+    if (carry) {
+      const last = out[out.length - 1];
+      if (last && !last[2]) last[0] += carry;
+      else out.push([carry, "plain", false]);
+      carry = "";
+    }
+    const last = out[out.length - 1];
+    if (last && last[1] === kind && last[2] === true) last[0] += text;
+    else out.push([text, kind, true]);
+  };
+
+  for (let i = 0; i < tokens.length; i++) {
+    const raw = tokens[i][0], kind = tokens[i][1];
+    const text = raw.indexOf("\t") >= 0 ? raw.replaceAll("\t", "    ") : raw;
+    const nextPos = pos + text.length;
+    if (nextPos <= h0 || pos >= h1) {
+      pushPlain(text, kind);
+    } else {
+      const s0 = h0 > pos ? h0 - pos : 0;
+      const s1 = h1 < nextPos ? h1 - pos : text.length;
+      if (s0 > 0) pushPlain(text.slice(0, s0), kind);
+      if (s1 > s0) pushEmph(text.slice(s0, s1), kind);
+      if (s1 < text.length) pushPlain(text.slice(s1), kind);
+    }
+    pos = nextPos;
   }
   if (carry && !out.length) out.push([carry, "plain", false]);
   return out;
@@ -612,54 +757,66 @@ export function wrapSpans(spans, maxCols, wideCols = 2) {
   const wide = Number.isFinite(wideCols) && wideCols > 0 ? wideCols : 2;
   if (!Array.isArray(spans) || !spans.length) return [[[" ", "plain", false]]];
 
-  // Fast path: check if entire line already fits in a single visual row
-  let total = 0;
-  for (let s = 0; s < spans.length; s++) {
-    const seg = spans[s][0];
-    for (let i = 0; i < seg.length;) {
-      const c = seg.charCodeAt(i);
-      const cp = c < 0xd800 ? c : seg.codePointAt(i);
-      total += charDisplayCols(cp, wide);
-      i += cp > 0xffff ? 2 : 1;
-    }
-    if (total > limit) break;
-  }
-  if (total <= limit) return [spans];
+  const nSpans = spans.length;
+  // Fast path 0: if worst-case UTF-16 length * max(1, wide) already fits, no character scan needed.
+  let rawLen = 0;
+  for (let s = 0; s < nSpans; s++) rawLen += spans[s][0].length;
+  if (rawLen * (wide > 1 ? wide : 1) <= limit) return [spans];
 
-  const lines = [[]];
+  // Single-pass lazy wrapping: scan without allocating until the first wrap point is actually hit.
+  let lines = null;
+  let curLine = null;
   let col = 0;
-  for (let s = 0; s < spans.length; s++) {
-    const [seg, kind, emph] = spans[s];
-    if (!seg) continue;
+  for (let s = 0; s < nSpans; s++) {
+    const sp = spans[s], seg = sp[0], kind = sp[1], emph = Boolean(sp[2]);
+    const slen = seg.length;
+    if (!slen) continue;
     let start = 0;
-    for (let i = 0; i < seg.length;) {
+    for (let i = 0; i < slen;) {
       const c = seg.charCodeAt(i);
-      const cp = c < 0xd800 ? c : seg.codePointAt(i);
-      const w = charDisplayCols(cp, wide);
+      let w, step;
+      if (c < 0x0300) {
+        w = 1; step = 1;
+      } else {
+        const cp = c < 0xd800 ? c : seg.codePointAt(i);
+        w = charDisplayCols(cp, wide);
+        step = cp > 0xffff ? 2 : 1;
+      }
       if (col > 0 && col + w > limit) {
-        if (i > start) lines[lines.length - 1].push([seg.slice(start, i), kind, Boolean(emph)]);
-        lines.push([]);
+        if (!lines) {
+          curLine = [];
+          for (let p = 0; p < s; p++) {
+            const prev = spans[p];
+            if (prev[0]) curLine.push([prev[0], prev[1], Boolean(prev[2])]);
+          }
+          lines = [curLine];
+        }
+        if (i > start) curLine.push([seg.slice(start, i), kind, emph]);
+        curLine = [];
+        lines.push(curLine);
         start = i;
         col = 0;
       }
       col += w;
-      i += cp > 0xffff ? 2 : 1;
+      i += step;
     }
-    if (seg.length > start) lines[lines.length - 1].push([seg.slice(start), kind, Boolean(emph)]);
+    if (lines && slen > start) curLine.push([start === 0 ? seg : seg.slice(start), kind, emph]);
   }
-  if (!lines[lines.length - 1].length && lines.length > 1) lines.pop();
+  if (!lines) return [spans];
+  if (!curLine.length && lines.length > 1) lines.pop();
   return lines;
 }
 
 /** Memoized row wrapper for `v_virtual_list` wrapped diff rendering. */
 export function wrapRowLines(row, maxCols, wideCols = 2) {
-  const key = `${maxCols}:${Math.round(wideCols * 100)}`;
-  if (row._wrapKey === key && row._wrappedLines) return row._wrappedLines;
+  const wideKey = Math.round(wideCols * 100);
+  if (row._wrapCols === maxCols && row._wrapWide === wideKey && row._wrappedLines) return row._wrappedLines;
   const baseSpans = row.spans && row.spans.length
     ? row.spans
-    : [[(row.text || " ").replaceAll("\t", "    "), "plain", false]];
+    : [[(row.text || " ").indexOf("\t") >= 0 ? (row.text || " ").replaceAll("\t", "    ") : (row.text || " "), "plain", false]];
   const wrapped = wrapSpans(baseSpans, maxCols, wideCols);
-  row._wrapKey = key;
+  row._wrapCols = maxCols;
+  row._wrapWide = wideKey;
   row._wrappedLines = wrapped;
   return wrapped;
 }

@@ -1,6 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { spaces, panes, focused, run, exec, home, notify, theme, readTextFile, layout, window } from "herdr";
+import { localWsl, toWindowsPath } from "./workspace.js";
 
 const MOD = "mods/t3-tools";
 
@@ -207,9 +208,12 @@ export default class Tools extends View {
       this.filter = this.input.value();
       cx.notify();
     });
+    this.watch = currentPlace().cwd;
+    this.lastToolsRaw = null;
+    this.skillCount = 0;
+    this.pluginCount = 0;
     this.refresh(cx);
     this.pollTimer = cx.timer.every(30000, (cx) => { if (isToolsActive()) this.refresh(cx); });
-    this.watch = null;
     this.watchTimer = cx.timer.every(1000, (cx) => {
       if (!isToolsActive()) return;
       const { cwd } = currentPlace();
@@ -228,22 +232,45 @@ export default class Tools extends View {
   refresh(cx) {
     if (this.loading) return;
     this.loading = true;
+    const hadTools = this.tools.length > 0;
     cx.spawn(async (cx) => {
+      let notifyNeeded = !hadTools;
       try {
         const h = norm(home());
         const { cwd } = currentPlace();
         const res = await exec("node", ["-e", SCAN_NODE, h, cwd]).catch(() => null);
         if (res && res.stdout) {
-          this.tools = JSON.parse(res.stdout);
-          this.error = null;
-        } else {
+          if (res.stdout !== this.lastToolsRaw) {
+            this.lastToolsRaw = res.stdout;
+            const parsed = JSON.parse(res.stdout);
+            let sc = 0, pc = 0;
+            for (let i = 0; i < parsed.length; i++) {
+              const item = parsed[i];
+              item._hay = `${item.name} ${item.id} ${item.description} ${item.kind} ${item.scope}`.toLowerCase();
+              if (item.kind === "skill") sc++;
+              else if (item.kind === "plugin" || item.kind === "mcp") pc++;
+            }
+            this.tools = parsed;
+            this.skillCount = sc;
+            this.pluginCount = pc;
+            this._visCache = null;
+            this.error = null;
+            notifyNeeded = true;
+          }
+        } else if (this.tools.length) {
           this.tools = [];
+          this.skillCount = 0;
+          this.pluginCount = 0;
+          this.lastToolsRaw = null;
+          this._visCache = null;
+          notifyNeeded = true;
         }
       } catch (e) {
         this.error = String(e);
+        notifyNeeded = true;
       } finally {
         this.loading = false;
-        cx.notify();
+        if (notifyNeeded) cx.notify();
       }
     });
   }
@@ -286,7 +313,7 @@ export default class Tools extends View {
     }
   }
 
-  reveal(item) {
+  async reveal(item) {
     const target = item.dir || item.path;
     if (!target) return;
     const plat = typeof window === "function" ? window()?.platform : "windows";
@@ -295,23 +322,28 @@ export default class Tools extends View {
     } else if (plat === "linux") {
       exec("xdg-open", [item.dir || target]).catch(() => null);
     } else {
-      const winTarget = target.replace(/\//g, "\\");
-      exec("explorer", [`/select,${winTarget}`]).catch(() => {
-        exec("explorer", [winTarget]).catch(() => null);
-      });
+      const distro = localWsl();
+      const winTarget = distro ? await toWindowsPath(target) : target.replace(/\//g, "\\");
+      if (!winTarget) { notify({ title: "No Windows path", body: `${distro} can't map this path for Windows`, level: "warning" }); return; }
+      exec("explorer.exe", [`/select,${winTarget}`]).catch(() => exec("explorer.exe", [winTarget]).catch(() => null));
     }
   }
 
   visible() {
+    if (this._visCache && this._visCache.tools === this.tools && this._visCache.filter === this.filter && this._visCache.cat === this.category) {
+      return this._visCache.list;
+    }
     const q = this.filter.trim().toLowerCase();
-    return this.tools.filter((t) => {
+    const list = this.tools.filter((t) => {
       if (this.category === "skill" && t.kind !== "skill") return false;
       if (this.category === "plugin" && t.kind !== "plugin" && t.kind !== "mcp") return false;
       if (this.category === "project" && t.scope !== "project") return false;
       if (this.category === "global" && t.scope !== "global" && t.scope !== "builtin") return false;
       if (!q) return true;
-      return `${t.name} ${t.id} ${t.description} ${t.kind} ${t.scope}`.toLowerCase().includes(q);
+      return (t._hay ?? `${t.name} ${t.id} ${t.description} ${t.kind} ${t.scope}`.toLowerCase()).includes(q);
     });
+    this._visCache = { tools: this.tools, filter: this.filter, cat: this.category, list };
+    return list;
   }
 
   scopeBadge(scope, t) {
@@ -399,8 +431,8 @@ export default class Tools extends View {
   render() {
     const t = theme(), cardHover = t.foreground + "12";
     const list = this.visible();
-    const skillCount = this.tools.filter((x) => x.kind === "skill").length;
-    const pluginCount = this.tools.filter((x) => x.kind === "plugin" || x.kind === "mcp").length;
+    const skillCount = this.skillCount;
+    const pluginCount = this.pluginCount;
 
     return v_flex().id("t3-tools").size_full().min_h(0).text_color(t.foreground).text_size(13)
       .child(h_flex().id("t3-tools-toolbar").h(40).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)

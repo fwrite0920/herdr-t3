@@ -15,11 +15,26 @@ export const STASH_FORMAT = "%gd%x1f%h%x1f%cr%x1f%gs";
 
 const VALID_TABS = new Set(["changes", "log", "branches"]);
 
-const sortKey = (name) => name.toLowerCase().replace(/\d+/g, (d) => d.padStart(16, "0"));
-const compareNames = (a, b) => {
-  const ka = sortKey(a), kb = sortKey(b);
-  return ka < kb ? -1 : ka > kb ? 1 : a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+const DIGIT_RE = /\d+/g;
+const sortKey = (name) => {
+  const lower = name.toLowerCase();
+  for (let i = 0; i < lower.length; i++) {
+    const c = lower.charCodeAt(i);
+    if (c >= 48 && c <= 57) return lower.replace(DIGIT_RE, (d) => d.padStart(16, "0"));
+  }
+  return lower;
 };
+const compareKeyed = (ka, kb, a, b) => ka < kb ? -1 : ka > kb ? 1 : a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
+function sortByName(items) {
+  const n = items.length;
+  if (n <= 1) return items.slice();
+  const pairs = new Array(n);
+  for (let i = 0; i < n; i++) pairs[i] = { item: items[i], k: sortKey(items[i].name) };
+  pairs.sort((p, q) => compareKeyed(p.k, q.k, p.item.name, q.item.name));
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = pairs[i].item;
+  return out;
+}
 
 /** Read persisted file list layout ("list" by default, or "tree"). */
 export function readViewMode() {
@@ -333,11 +348,27 @@ export function filterCommits(commits, query) {
   if (!q.active) return commits;
   if (q.path && !q.grep && !q.author && !q.sha) return commits;
   const tokens = [q.sha, q.author, ...q.grep.split(/\s+/)].filter(Boolean).map((s) => s.toLowerCase());
-  if (!tokens.length) return commits;
-  return commits.filter((c) => {
-    const hay = `${c.sha} ${c.shortSha} ${c.subject} ${c.body} ${c.author} ${(c.refs || []).map((r) => r.label).join(" ")}`.toLowerCase();
-    return tokens.every((tok) => hay.includes(tok));
-  });
+  const tLen = tokens.length;
+  if (!tLen) return commits;
+  const out = [];
+  for (let i = 0; i < commits.length; i++) {
+    const c = commits[i];
+    let hay = c._hay;
+    if (hay === undefined) {
+      let refs = "";
+      if (c.refs && c.refs.length) {
+        refs = c.refs.length === 1 ? c.refs[0].label : c.refs.map((r) => r.label).join(" ");
+      }
+      hay = `${c.sha} ${c.shortSha} ${c.subject} ${c.body} ${c.author} ${refs}`.toLowerCase();
+      c._hay = hay;
+    }
+    let ok = true;
+    for (let j = 0; j < tLen; j++) {
+      if (hay.indexOf(tokens[j]) < 0) { ok = false; break; }
+    }
+    if (ok) out.push(c);
+  }
+  return out;
 }
 
 /**
@@ -482,9 +513,13 @@ export function parseWorktreeStatus(stdout) {
   return { dirtyCount, ahead: info.ahead, behind: info.behind };
 }
 
+const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
 /** Parse a unified diff hunk header `@@ -a,b +c,d @@` into line range metadata. */
 export function parseHunkRange(text) {
-  const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(String(text || ""));
+  const s = String(text || "");
+  if (s.charCodeAt(0) !== 64) return null; // '@'
+  const m = HUNK_RE.exec(s);
   if (!m) return null;
   const oldStart = Number(m[1]);
   const oldCount = m[2] === undefined ? 1 : Number(m[2]);
@@ -509,29 +544,36 @@ export function buildWorkingDiffArgs(file, { section = "all", hasHead = true }) 
 /** Parse unified diff lines into renderable numbered rows (with both oldNum, newNum, and hunk range). */
 export function diffRows(lines) {
   let old = 0, next = 0;
-  return lines.map((line) => {
-    const hunk = parseHunkRange(line);
-    if (hunk) {
-      old = hunk.oldStart;
-      next = hunk.newStart;
-      return { kind: "@", text: line, hunk };
+  const n = lines.length;
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const line = lines[i];
+    const c0 = line.charCodeAt(0);
+    if (c0 === 32) { // ' '
+      const o = old++, nn = next++;
+      out[i] = { kind: " ", number: nn, oldNum: o, newNum: nn, text: line.slice(1) || " " };
+    } else if (c0 === 43) { // '+'
+      const nn = next++;
+      out[i] = { kind: "+", number: nn, oldNum: undefined, newNum: nn, text: line.slice(1) || " " };
+    } else if (c0 === 45) { // '-'
+      const nn = old++;
+      out[i] = { kind: "-", number: nn, oldNum: nn, newNum: undefined, text: line.slice(1) || " " };
+    } else if (c0 === 64 && line.startsWith("@@ -")) {
+      const hunk = parseHunkRange(line);
+      if (hunk) {
+        old = hunk.oldStart;
+        next = hunk.newStart;
+        out[i] = { kind: "@", text: line, hunk };
+      } else {
+        out[i] = { kind: "", text: line };
+      }
+    } else if (c0 === 100 && line.startsWith("diff --git ")) {
+      out[i] = { kind: "file", text: line };
+    } else {
+      out[i] = { kind: "", text: line };
     }
-    if (line.startsWith("diff --git ")) return { kind: "file", text: line };
-    const kind = line[0];
-    if (kind === "-") {
-      const n = old++;
-      return { kind, number: n, oldNum: n, newNum: undefined, text: line.slice(1) || " " };
-    }
-    if (kind === "+") {
-      const n = next++;
-      return { kind, number: n, oldNum: undefined, newNum: n, text: line.slice(1) || " " };
-    }
-    if (kind === " ") {
-      const o = old++, n = next++;
-      return { kind, number: n, oldNum: o, newNum: n, text: line.slice(1) || " " };
-    }
-    return { kind: "", text: line };
-  });
+  }
+  return out;
 }
 
 /** Format clean, concise context snippets for 1-click Agent handoff (file, line, range, commit, conflicts, stash). */
@@ -563,50 +605,67 @@ export function formatAgentMention(kind, payload) {
   return "";
 }
 
+const TREE_ROOT_CACHE = new WeakMap();
+
 /** Build a nested raw tree from changed files, compacting single-child folder chains. */
 function makeTreeRoot(files) {
+  if (Array.isArray(files)) {
+    const len = files.length;
+    const cached = TREE_ROOT_CACHE.get(files);
+    if (cached && cached.len === len && cached.first === files[0] && cached.last === files[len - 1]) return cached.root;
+  }
   const root = { name: "", path: "", dirs: new Map(), files: [] };
-  for (const file of files) {
-    const parts = file.path.split("/").filter(Boolean);
-    if (!parts.length) continue;
-    let cur = root;
-    for (let i = 0; i < parts.length - 1; i++) {
-      const seg = parts[i];
-      const nextPath = cur.path ? `${cur.path}/${seg}` : seg;
-      let child = cur.dirs.get(seg);
-      if (!child) {
-        child = { name: seg, path: nextPath, dirs: new Map(), files: [] };
-        cur.dirs.set(seg, child);
+  for (let k = 0; k < files.length; k++) {
+    const file = files[k], p = file.path;
+    if (!p) continue;
+    let cur = root, start = 0, slash = p.indexOf("/");
+    while (slash >= 0) {
+      if (slash > start) {
+        const seg = p.slice(start, slash);
+        let child = cur.dirs.get(seg);
+        if (!child) {
+          child = { name: seg, path: cur.path ? `${cur.path}/${seg}` : seg, dirs: new Map(), files: [] };
+          cur.dirs.set(seg, child);
+        }
+        cur = child;
       }
-      cur = child;
+      start = slash + 1;
+      slash = p.indexOf("/", start);
     }
-    cur.files.push({ name: parts[parts.length - 1], path: file.path, file });
+    if (start < p.length) {
+      cur.files.push({ name: start === 0 ? p : p.slice(start), path: p, file });
+    }
   }
 
   const finalize = (node) => {
-    const dirs = [...node.dirs.values()]
-      .map((dir) => {
-        const top = dir.path;
-        let cur = dir, label = dir.name;
-        while (cur.dirs.size === 1 && cur.files.length === 0) {
-          const [only] = cur.dirs.values();
-          label += ` / ${only.name}`;
-          cur = only;
-        }
-        const built = finalize(cur);
-        return { ...built, name: label, path: cur.path, top };
-      })
-      .sort((a, b) => compareNames(a.name, b.name));
-
-    const sortedFiles = [...node.files].sort((a, b) => compareNames(a.name, b.name));
-    const allFiles = [
-      ...dirs.flatMap((d) => d.allFiles),
-      ...sortedFiles.map((f) => f.file),
-    ];
+    const rawDirs = [];
+    for (const dir of node.dirs.values()) {
+      const top = dir.path;
+      let cur = dir, label = dir.name;
+      while (cur.dirs.size === 1 && cur.files.length === 0) {
+        const only = cur.dirs.values().next().value;
+        label += ` / ${only.name}`;
+        cur = only;
+      }
+      const built = finalize(cur);
+      rawDirs.push({ ...built, name: label, path: cur.path, top });
+    }
+    const dirs = sortByName(rawDirs);
+    const sortedFiles = sortByName(node.files);
+    const allFiles = [];
     let add = 0, del = 0;
-    for (const f of allFiles) {
+    for (let i = 0; i < dirs.length; i++) {
+      const d = dirs[i];
+      add += d.add;
+      del += d.del;
+      const df = d.allFiles;
+      for (let j = 0; j < df.length; j++) allFiles.push(df[j]);
+    }
+    for (let i = 0; i < sortedFiles.length; i++) {
+      const f = sortedFiles[i].file;
       add += f.add || 0;
       del += f.del || 0;
+      allFiles.push(f);
     }
     return {
       name: node.name,
@@ -620,7 +679,12 @@ function makeTreeRoot(files) {
     };
   };
 
-  return finalize(root);
+  const built = finalize(root);
+  if (Array.isArray(files)) {
+    const len = files.length;
+    TREE_ROOT_CACHE.set(files, { len, first: files[0], last: files[len - 1], root: built });
+  }
+  return built;
 }
 
 /**

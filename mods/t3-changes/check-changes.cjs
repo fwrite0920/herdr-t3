@@ -1,8 +1,46 @@
 const assert = require("node:assert/strict");
 const { pathToFileURL } = require("node:url");
 const path = require("node:path");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+function checkWorktreeSpaces() {
+  const commands = [];
+  let spaces = [
+    { id: "remote", machine: "wsl", folder: "/home/me/Repo" },
+    { id: "other-case", machine: null, folder: "/home/me/repo" },
+    { id: "local", folder: "/home/me/Repo/" },
+  ];
+  const source = fs.readFileSync(path.join(__dirname, "main.js"), "utf8")
+    .replace(/^import\s[\s\S]*?from "[^"]+";\r?\n/gm, "")
+    .replace("export default class Changes", "globalThis.Changes = class Changes");
+  const ctx = { View: class {}, window: () => ({ platform: "windows" }), spaces: () => spaces,
+    run: (action, args) => commands.push([action, Object.fromEntries(Object.entries(args))]) };
+  vm.runInNewContext(source, ctx);
+  const changes = new ctx.Changes();
+  changes.flash = () => {};
+  changes.openWorktreeSpace({ path: "/home/me/Repo" });
+  assert.deepEqual(commands.pop(), ["space.select", { id: "local" }]);
+  changes.openWorktreeSpace({ path: "/home/me/REPO" });
+  assert.deepEqual(commands.pop(), ["space.new", { folder: "/home/me/REPO", machine: "" }]);
+  changes.on = "wsl";
+  changes.openWorktreeSpace({ path: "/home/me/Repo" });
+  assert.deepEqual(commands.pop(), ["space.select", { id: "remote" }]);
+
+  spaces = [
+    { id: "drive", machine: "", folder: "C:\\Users\\me\\Repo\\" },
+    { id: "unc", machine: null, folder: "\\\\Server\\Share\\Repo" },
+  ];
+  changes.on = null;
+  changes.openWorktreeSpace({ path: "c:/users/me/repo" });
+  assert.deepEqual(commands.pop(), ["space.select", { id: "drive" }]);
+  changes.openWorktreeSpace({ path: "//server/share/repo/" });
+  assert.deepEqual(commands.pop(), ["space.select", { id: "unc" }]);
+}
 
 async function main() {
+  checkWorktreeSpaces();
+
   const store = new Map();
   globalThis.localStorage = {
     getItem: (k) => (store.has(k) ? store.get(k) : null),

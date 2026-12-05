@@ -17,6 +17,7 @@ import { writeLabel } from "./labels.js";
 import { openMenu } from "./menu.js";
 import { panelState, togglePanel, hidePanel, syncPanel, restorePanel } from "./panel.js";
 import { button as drawButton, radiusOf } from "./button.js";
+import { pathForWorkspace } from "./workspace.js";
 
 const inboxShown = () => sidebarParts(layout()).stack?.active === "inbox";
 // The tab bar's row, as layouts/herdr-t3.json has it.
@@ -167,7 +168,7 @@ export default class Tabs extends View {
     this.agyBusy = true;
     cx.spawn(async () => {
       try {
-        const script = `${appHome()}/mods/t3-tabs/resolve-agy-titles.cjs`;
+        const script = await pathForWorkspace(`${appHome()}/mods/t3-tabs/resolve-agy-titles.cjs`);
         const r = await exec("node", [script, home(), JSON.stringify(targets)], { timeout: 4000 }).catch(() => null);
         if (r?.code !== 0 || !r.stdout) return;
         const found = JSON.parse(r.stdout);
@@ -372,12 +373,15 @@ export default class Tabs extends View {
     // The work column's width, in a strip the bar's controls can't change: measured in the bar, their collapsing would undo itself.
     // on_size_change reports zoomed pixels. Past T3's 768 for the same controls: here they share the row with the tabs.
     if (props()?.part === "measure") return div().id("bar-measure").size_full()
-      .on_size_change((size) => setShared(KEY.compact, size.width / (Number(settings()?.zoom) || 1) < 1024));
+      .on_size_change((size) => {
+        const next = size.width / (Number(settings()?.zoom) || 1) < 1024;
+        if (next !== this._lastCompact) { this._lastCompact = next; setShared(KEY.compact, next); }
+      });
     const t = theme(), w = window();
     if (props()?.part === "keys") {
       syncPanel(this);
       keepRecent();
-      this.navigation.frame();
+      this.navigation.trackOnly();
       this.fitRow(w);
       const mouseHistory = (e, cx) => {
         const m = e.modifiers;
@@ -401,19 +405,20 @@ export default class Tabs extends View {
     // from the window's corner as the sidebar's from its edge; the window's own buttons (Windows) 2. Review's toggle before
     // it ends 2 in itself, so 6 first, the boxes 8 apart. With nothing to draw, 10 after that toggle, so it ends at 12 the
     // same way; with no toggle either, none, and Actions keeps its own 8.
-    const newTabShown = !this.navigation.atHome, toggleShown = panelState().pages.length > 0 && !reviewToggle(layout());
+    const rootEnd = layout(), panelSt = panelState(), revTog = reviewToggle(rootEnd);
+    const newTabShown = !this.navigation.atHome, toggleShown = panelSt.pages.length > 0 && !revTog;
     const endShown = newTabShown || toggleShown || w?.buttons;
     if (props()?.part === "end") return focusRoot(this, h_flex().size_full().items_center().justify_end().bg(t.chrome)
-      .child(h_flex().id("tabs-end").flex_none().pl(endShown && reviewToggle(layout()) ? 6 : 0).pr(w?.buttons ? 2 : endShown ? 12 : reviewToggle(layout()) ? 10 : 0).gap(4).items_center().on_size_change((size) => this.fit(size))
+      .child(h_flex().id("tabs-end").flex_none().pl(endShown && revTog ? 6 : 0).pr(w?.buttons ? 2 : endShown ? 12 : revTog ? 10 : 0).gap(4).items_center().on_size_change((size) => this.fit(size))
         .when(newTabShown, el => el.child(button("tab-new", "mods/t3-tabs/icons/plus.svg", "New tab", () => newTab(spaces().find(s => s.active)), "t3-tabs.new")))
         // The space panel's toggle, last before the window's buttons, over where it opens: the sidebar's panel-left, mirrored.
         // It opens on the page last shown; the panel's head picks the page. Lit while open.
         .when(toggleShown, el => el.child(button("panel-toggle", "mods/t3-tabs/icons/panel-right.svg",
-          panelState().open ? "Hide panel" : "Show panel", () => togglePanel(), "t3-tabs.panel")))
+          panelSt.open ? "Hide panel" : "Show panel", () => togglePanel(), "t3-tabs.panel")))
         .when(w?.buttons, el => el.child(button("minimize", w.platform === "windows" ? "mods/t3-tabs/icons/win-min.svg" : undefined, "Minimize", () => run("window.minimize"), undefined, "sm", w.platform === "windows" ? undefined : "−"))
           .child(button("maximize", w.platform === "windows" ? `mods/t3-tabs/icons/${w.maximized ? "win-restore" : "win-max"}.svg` : undefined, w.maximized ? "Restore" : "Maximize", () => run("window.maximize"), undefined, "sm", w.platform === "windows" ? undefined : "□"))
           .child(button("close-window", w.platform === "windows" ? "mods/t3-tabs/icons/win-close.svg" : "mods/t3-tabs/icons/x.svg", "Close window", () => run("window.close"), undefined, "sm")))));
-    const space = spaces().find(p => p.active);
+    const spList = spaces(), space = spList.find(p => p.active);
     // At Home, none: the brand bar's lit mark tells where this is.
     const { tabs: shown, context: ctx } = this.navigation.frame(!props()?.part), inbox = inboxShown();
     // With the Inbox, the breadcrumb holds the tab in view and the parent's: the strip has the rest.
@@ -423,19 +428,62 @@ export default class Tabs extends View {
     if (this.hot?.startsWith("close-") && !closable.some(c => this.hot === `close-${c.id}`)) this.hot = null;
     // Each agent with its sub-agents (tree.js).
     const every = agents(), all = terminals(), under = subAgents(every, all);
+    const termByAddr = new Map(all.map((k) => [k.address, k]));
     const st = (a) => treeStatus(ownStatus(a.status, a.address, all), under(a.address));
-    const ps = panes(), tabName = namer();
+    const ps = panes(), tabName = namer(all, spList, every);
+    const panesByTab = new Map();
+    for (let i = 0; i < ps.length; i++) {
+      const p = ps[i];
+      let arr = panesByTab.get(p.tab);
+      if (!arr) { arr = []; panesByTab.set(p.tab, arr); }
+      arr.push(p);
+    }
+    const agentsByTab = new Map();
+    for (let i = 0; i < every.length; i++) {
+      const a = every[i];
+      let arr = agentsByTab.get(a.tab);
+      if (!arr) { arr = []; agentsByTab.set(a.tab, arr); }
+      arr.push(a);
+    }
     // The tab's most urgent agent, ranked as the app ranks tabs; a done one only while it's still news.
+    const statusCache = new Map();
     const statusOf = (c) => {
-      const words = [...every.filter(a => a.tab === c.id).map(a => st(a) === "done" && notNews(all.find(k => k.address === a.address), a.status, under(a.address)) ? "idle" : st(a)), ...ps.filter(p => p.tab === c.id && p.mod).map(p => modStatus(p))];
-      return words.includes("blocked") ? "blocked"
-        : words.includes("done") ? "done"
-        : words.includes("working") ? "working" : null;
+      let cached = statusCache.get(c.id);
+      if (cached !== undefined) return cached;
+      let hasBlocked = false, hasDone = false, hasWorking = false;
+      const tabAgents = agentsByTab.get(c.id);
+      if (tabAgents) {
+        for (let i = 0; i < tabAgents.length; i++) {
+          const a = tabAgents[i];
+          const ks = under(a.address);
+          let s = treeStatus(ownStatus(a.status, a.address, all), ks);
+          if (s === "done" && notNews(termByAddr.get(a.address), a.status, ks)) s = "idle";
+          if (s === "blocked") { hasBlocked = true; break; }
+          if (s === "done") hasDone = true;
+          else if (s === "working") hasWorking = true;
+        }
+      }
+      if (!hasBlocked) {
+        const tabPanes = panesByTab.get(c.id);
+        if (tabPanes) {
+          for (let i = 0; i < tabPanes.length; i++) {
+            const p = tabPanes[i];
+            if (!p.mod) continue;
+            const ms = modStatus(p);
+            if (ms === "blocked") { hasBlocked = true; break; }
+            if (ms === "done") hasDone = true;
+            else if (ms === "working") hasWorking = true;
+          }
+        }
+      }
+      cached = hasBlocked ? "blocked" : hasDone ? "done" : hasWorking ? "working" : null;
+      statusCache.set(c.id, cached);
+      return cached;
     };
     // A zoomed tab with more than one pane shows them, a segment each (paneGroup): in Lists the tab in view; with the Inbox a
     // program tab in view, or beside the agents in view the panes that aren't theirs, as its agents are in the breadcrumb.
     const zoomedIn = (tab) => {
-      const mine = ps.filter(p => p.tab === tab), z = mine.find(p => p.zoomed);
+      const mine = panesByTab.get(tab) ?? [], z = mine.find(p => p.zoomed);
       return mine.length > 1 && z ? { mine, z } : null;
     };
     /** @type {any[]} Tabs, zoomed tabs' panes and rules. */
@@ -546,7 +594,7 @@ export default class Tabs extends View {
         .on_mouse_down("right", (_e, cx) => { detailsFor(this, null, cx); openMenu(this, "tab", { id: c.id, space: space.id }, cx); })
         // Its name's whole width, whatever the tab's: clipped to nothing, it only measures.
         .child(div().id(`name-${c.id}`).absolute().top(0).left(0).h(0).overflow_hidden().whitespace_nowrap().child(label)
-          .on_size_change((size, cx) => { this.nameW[c.id] = size.width / settings().zoom; cx.notify(); }))
+          .on_size_change((size, cx) => { const w = size.width / (settings().zoom || 1); if (Math.abs(w - (this.nameW[c.id] ?? 0)) > 0.5) { this.nameW[c.id] = w; cx.notify(); } }))
         // The card belongs to the icon and name, as T3's and Zed's: on the way to the × it goes.
         .child(h_flex().id(`label-${c.id}`).flex_1().min_w(0).h_full().gap(6).items_center()
           .on_hover((on, cx) => { detailsFor(this, on && says ? c.id : null, cx, 350); cx.notify(); })
@@ -566,7 +614,7 @@ export default class Tabs extends View {
     const notice = sidebar?.hidden && this.undoNotice(t);
     const tabScroll = h_flex().id("tab-scroll").relative().h_full().items_center().overflow_hidden()
       .when(Boolean(ctx), el => el.w(stripWant).flex_shrink(1).min_w(0)
-        .on_size_change((size, cx) => { this.stripW = size.width / settings().zoom; cx.notify(); }))
+        .on_size_change((size, cx) => { const w = size.width / (settings().zoom || 1); if (Math.abs(w - (this.stripW ?? 0)) > 0.5) { this.stripW = w; cx.notify(); } }))
       .when(!ctx, el => el.flex_1().min_w(0))
       .child(h_flex().id("tab-strip").flex_none().h_full().items_center().gap(TAB_GAP).ml(-at)
         .children(entries.map(e => e.rule ? div().id(e.id).w(1).h(16).mx(4).flex_none().bg(t.dim)
@@ -601,7 +649,7 @@ export default class Tabs extends View {
       // The tabs' row, measured whole: with the Inbox the viewed agent (program icon + name) leads and the tool strip sits beside it after a rule,
       // inside a flex-1 tail so free space stays to the right before Actions.
       .child(h_flex().id("tab-area").flex_1().min_w(0).h_full().items_center().gap(8)
-        .on_size_change((size, cx) => { this.area = size.width / settings().zoom; cx.notify(); })
+        .on_size_change((size, cx) => { const w = size.width / (settings().zoom || 1); if (Math.abs(w - (this.area ?? 0)) > 0.5) { this.area = w; cx.notify(); } })
         .when(hasCrumb, el => {
           const reserve = entries.length ? Math.min(stripWant, area > 280 ? Math.max(120, Math.floor(area * 0.35)) : 0) : 0;
           const crumbMax = Math.max(0, area - reserve - (entries.length ? 21 : 8));
@@ -740,7 +788,7 @@ export default class Tabs extends View {
         .on_mouse_down("left", stopPress).on_click(() => focusPane(p.pane))
         .on_mouse_down("right", (_e, cx) => openMenu(this, "pane", { pane: p.pane, terminal: p.terminal }, cx))
         .child(div().id(`name-${id}`).absolute().top(0).left(0).h(0).overflow_hidden().whitespace_nowrap().child(label)
-          .on_size_change((size, cx) => { this.nameW[id] = size.width / settings().zoom; cx.notify(); }))
+          .on_size_change((size, cx) => { const w = size.width / (settings().zoom || 1); if (Math.abs(w - (this.nameW[id] ?? 0)) > 0.5) { this.nameW[id] = w; cx.notify(); } }))
         .child(div().size(16).flex_none().flex().items_center().justify_center().child(glyph))
         .child(div().flex_1().min_w(0).truncate().child(label)), 6);
     };

@@ -36,32 +36,57 @@ export default class Picker extends View {
   // Every pane: the ones you were in lately first, newest first (the tab bar keeps them, t3-tabs.recent); then the current
   // space's, then its machine's, as New orders spaces, each space's in tab order; the pane you're in last. Typing, a name that
   // matches goes before a folder or space that does.
-  items() {
-    const q = this.filter.toLowerCase(), ps = panes(), all = terminals(), name = namer(), kids = subAgents(agents(), all);
-    const mine = spaces().find((s) => s.active)?.machine ?? null;
+  items(ps = panes(), all = terminals(), sp = spaces(), ag = agents()) {
+    const q = this.filter.toLowerCase(), name = namer(all, sp, ag), kids = subAgents(ag, all);
+    const homeId = shared(KEY.home);
+    const mine = sp.find((s) => s.active)?.machine ?? null;
     const rank = (s) => (s.active ? 0 : (s.machine ?? null) === mine ? 1 : 2);
-    const rows = [...spaces()].sort((a, b) => rank(a) - rank(b) || (a.machine ?? "").localeCompare(b.machine ?? "")).flatMap((s) => s.tabs.flatMap((c) =>
-      // Home has its own key and nothing to find.
-      ps.filter((p) => p.tab === c.id && s.id !== shared(KEY.home)).map((p) => {
-        const under = p.terminal ? kids(p.terminal) : [];
-        return {
-          key: `pane:${p.pane}`, p, s, label: name(p), program: programOf(p), team: under.length, under, here: s.active && c.active && p.focused,
-          status: p.mod ? modStatus(p) : treeStatus(ownStatus(p.status, p.terminal, all), under),
-          // A tab's own name only if someone gave it: else it's its position ("4") or what it was first, not what runs in it.
-          words: [s.name, s.machine ?? "", c.named ? c.name : "", name(p), programOf(p)?.name ?? "", p.program?.key ?? "", p.branch ?? "", (p.cwd ?? "").split(/[\\/]/).pop()],
-        };
-      })));
+    const panesByTab = new Map();
+    for (let i = 0; i < ps.length; i++) {
+      const p = ps[i];
+      let arr = panesByTab.get(p.tab);
+      if (!arr) { arr = []; panesByTab.set(p.tab, arr); }
+      arr.push(p);
+    }
+    const termByAddr = new Map();
+    for (let i = 0; i < all.length; i++) termByAddr.set(all[i].address, all[i]);
+    const rows = [];
+    const sortedSpaces = [...sp].filter((s) => s.id !== homeId).sort((a, b) => rank(a) - rank(b) || (a.machine ?? "").localeCompare(b.machine ?? ""));
+    for (const s of sortedSpaces) {
+      for (const c of s.tabs) {
+        const list = panesByTab.get(c.id);
+        if (!list) continue;
+        for (const p of list) {
+          const under = p.terminal ? kids(p.terminal) : [];
+          const label = name(p), program = programOf(p);
+          rows.push({
+            key: `pane:${p.pane}`, p, s, term: termByAddr.get(p.terminal), label, program, team: under.length, under, here: s.active && c.active && p.focused,
+            status: p.mod ? modStatus(p) : treeStatus(ownStatus(p.status, p.terminal, all), under),
+            // A tab's own name only if someone gave it: else it's its position ("4") or what it was first, not what runs in it.
+            words: [s.name, s.machine ?? "", c.named ? c.name : "", label, program?.name ?? "", p.program?.key ?? "", p.branch ?? "", (p.cwd ?? "").split(/[\\/]/).pop()],
+          });
+        }
+      }
+    }
     // Not by `focused`: each tab has its own. The pane you're in is the recent list's first.
     const here = focused()?.pane, recent = (shared(KEY.recent) ?? []).filter((p) => p !== here);
-    const place = (r) => r.p.pane === here ? Infinity : recent.includes(r.p.pane) ? recent.indexOf(r.p.pane) - recent.length : 0;
+    const recentRank = new Map();
+    for (let i = 0; i < recent.length; i++) if (!recentRank.has(recent[i])) recentRank.set(recent[i], i - recent.length);
     const tokens = q.trim().split(/\s+/).filter(Boolean);
-    const named = (r) => !tokens.length || tokens.every((tok) => r.label.toLowerCase().includes(tok)) ? 0 : 1;
-    return rows.filter((r) => {
-      if (!tokens.length) return true;
-      const hay = r.words.join(" ").toLowerCase();
-      return tokens.every((tok) => hay.includes(tok));
-    })
-      .map((r, i) => ({ r, i })).sort((a, b) => named(a.r) - named(b.r) || place(a.r) - place(b.r) || a.i - b.i).map(({ r }) => r);
+    const filtered = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (tokens.length) {
+        const hay = r.words.join(" ").toLowerCase();
+        if (!tokens.every((tok) => hay.includes(tok))) continue;
+      }
+      const lblLower = tokens.length ? r.label.toLowerCase() : "";
+      const namedScore = !tokens.length || tokens.every((tok) => lblLower.includes(tok)) ? 0 : 1;
+      const placeScore = r.p.pane === here ? Infinity : (recentRank.get(r.p.pane) ?? 0);
+      filtered.push({ r, i, namedScore, placeScore });
+    }
+    filtered.sort((a, b) => a.namedScore - b.namedScore || a.placeScore - b.placeScore || a.i - b.i);
+    return filtered.map(({ r }) => r);
   }
 
   choose(item) {
@@ -70,12 +95,12 @@ export default class Picker extends View {
     focusPane(item.p.pane);
   }
 
-  row(item, i, ps, all) {
-    const t = theme(), on = this.at === i, s = item.s, st = item.status;
+  row(item, i, ps, all, t = theme()) {
+    const on = this.at === i, s = item.s, st = item.status;
     // The same marks as the pane headers, tabs and agents list.
     const mark = st === "working" ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)
       : st === "blocked" ? div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(11).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!")
-      : st === "done" && !notNews(all.find(k => k.address === item.p.terminal), item.p.status, item.under) ? div().size(6).flex_none().rounded_full().bg(t.done) : null;
+      : st === "done" && !notNews(item.term ?? all.find(k => k.address === item.p.terminal), item.p.status, item.under) ? div().size(6).flex_none().rounded_full().bg(t.done) : null;
     return h_flex().id(item.key).w_full().h(ROW).px(8).py(6).gap(8).rounded(4).items_center().flex_none()
       .role("button").accessibility_label(item.label)
       .when(on, (el) => el.bg(t.selected))
@@ -98,7 +123,7 @@ export default class Picker extends View {
   }
 
   render() {
-    const t = theme(), ps = panes(), all = terminals(), items = this.items();
+    const t = theme(), ps = panes(), all = terminals(), items = this.items(ps, all);
     // Opens on the first row: the pane you were in before, or another; never the one you're in, where Enter would go nowhere.
     if (this.at === null) this.at = 0;
     this.at = Math.min(this.at, Math.max(0, items.length - 1));

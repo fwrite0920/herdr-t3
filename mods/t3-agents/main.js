@@ -164,7 +164,7 @@ export default class Agents extends View {
     return agentStatus(this, t, a, note, id);
   }
 
-  compute() {
+  compute(forRender = false) {
     const sort = sortOf();
     let list = agents();
     this.listed = new Map(list.map((a) => [a.address, a.status]));
@@ -172,14 +172,26 @@ export default class Agents extends View {
     // A mod pane has no agent of its own, and Herdr's is then the chosen one, else the first of all: it counts only in that tab, as in the inbox.
     const f = focused();
     const shown = f?.pane && !f.terminal && !list.some((a) => a.tab === f.tab && a.address === f.agent) ? null : f?.agent;
-    const ps = panes();
+    const ps = forRender ? panes() : null;
     const now = Date.now();
     // A kept sub-agent (one with a pane) is in agents() too: under its parent it gets no row of its own, unless pinned, as Herdr's list (#539).
-    const nested = new Set(list.flatMap((a) => descendants(all, a.address).map((k) => k.address)));
-    const pins = this.pins, top = new Set(list.filter((a) => pins.includes(a.address) || !nested.has(a.address)).map((a) => a.address));
+    const nested = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const desc = descendants(all, list[i].address);
+      for (let j = 0; j < desc.length; j++) nested.add(desc[j].address);
+    }
+    const pins = this.pins;
+    const pinSet = new Set(pins);
+    const top = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      if (pinSet.has(a.address) || !nested.has(a.address)) top.add(a.address);
+    }
+    const byAddress = new Map();
+    for (let i = 0; i < all.length; i++) byAddress.set(all[i].address, all[i]);
     // A sub-agent folded away from view lights its nearest listed ancestor, as T3's resolveSidebarRowThreadId does.
     const ancestor = (() => {
-      const byAddress = new Map(all.map((k) => [k.address, k])), seen = new Set();
+      const seen = new Set();
       let k = byAddress.get(shown);
       while (k && !top.has(k.address) && !seen.has(k.address)) { seen.add(k.address); k = byAddress.get(k.parent); }
       return k && top.has(k.address) ? k.address : null;
@@ -197,19 +209,27 @@ export default class Agents extends View {
     const own = (a) => ownStatus(a.status, a.address, all);
     // Settled or snoozed only drops the done dot, as tabs and pane headers do: hiding work is the Inbox's (docs/adr/0002).
     const shownStatus = (a) => {
-      const s = treeStatus(own(a), kidsOf.get(a.address));
-      return s === "done" && notNews(all.find(k => k.address === a.address), own(a), kidsOf.get(a.address)) ? "idle" : s;
+      const ow = own(a), ks = kidsOf.get(a.address);
+      const s = treeStatus(ow, ks);
+      return s === "done" && notNews(byAddress.get(a.address), ow, ks) ? "idle" : s;
     };
     const urgency = new Map(list.map((a) => {
-      const s = treeStatus(ownStatus(this.word(a), a.address, all), kidsOf.get(a.address));
-      const eff = s === "done" && notNews(all.find(k => k.address === a.address), own(a), kidsOf.get(a.address)) ? "idle" : s;
+      const ks = kidsOf.get(a.address);
+      const s = treeStatus(ownStatus(this.word(a), a.address, all), ks);
+      const eff = s === "done" && notNews(byAddress.get(a.address), own(a), ks) ? "idle" : s;
       return [a.address, RANK[eff] ?? 0];
     }));
     const rankOf = (a) => urgency.get(a.address);
     if (byPriority) list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     this.prune(all);
-    const pinned = this.pins.map((p) => list.find((a) => a.address === p)).filter(Boolean);
-    const rest = list.filter((a) => !this.pins.includes(a.address));
+    const listByAddr = new Map();
+    for (let i = 0; i < list.length; i++) listByAddr.set(list[i].address, list[i]);
+    const pinned = [];
+    for (let i = 0; i < pins.length; i++) {
+      const hit = listByAddr.get(pins[i]);
+      if (hit) pinned.push(hit);
+    }
+    const rest = list.filter((a) => !pinSet.has(a.address));
     list = [...pinned, ...rest];
     const groups = /** @type {any[]} */ (pinned.length ? [{ id: "pinned", label: "Pinned", status: null, members: pinned }] : []);
     for (const a of rest) {
@@ -232,13 +252,13 @@ export default class Agents extends View {
         if (shared(KEY.agentOrder) !== "lists") setShared(KEY.agentOrder, "lists");
       }
     } else this.agentOrder = null;
-    return { sort, list, all, shown, ps, now, viewing, byPriority, own, shownStatus, pinned, groups };
+    return { sort, list, all, shown, ps, now, viewing, byPriority, own, shownStatus, pinned, pinSet, groups };
   }
 
   render(cx) {
     const t = theme();
     if (props()?.sortMenu) return this.sortMenu(t);
-    const data = this.compute();
+    const data = this.compute(true);
     const { sort, list } = data;
     const entries = agentEntries(this, t, data);
 

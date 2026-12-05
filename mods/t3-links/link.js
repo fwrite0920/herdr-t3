@@ -5,11 +5,12 @@ import { spaces, panes, home, exec, run, setShared } from "herdr";
 import * as fs from "fs/promises";
 import { KEY } from "./store.js";
 import { BINARY, parseLinkPlace, resolveLinkPath, resolveSpaceRoot, relativeToRoot } from "./parser.js";
+import { localWsl } from "./workspace.js";
 
 const CHECK_TIMEOUT = 5000;
 
 async function isRegularFile(path, machine) {
-  if (machine) {
+  if (machine || localWsl()) {
     try {
       const r = await exec("test", ["-f", path], { on: machine, timeout: CHECK_TIMEOUT });
       return r.code === 0;
@@ -30,9 +31,6 @@ export async function handleLink({ link, source }) {
   const filePath = resolveLinkPath(link, source, own.rest);
   if (!filePath || BINARY.test(filePath)) return "pass";
 
-  const on = source.machine ?? null;
-  if (!await isRegularFile(filePath, on)) return "pass";
-
   const all = spaces();
   const sp = all.find((s) => s.id === source.space) ?? all.find((s) => s.tabs.some((t) => t.id === source.tab));
   if (!sp) return "pass";
@@ -40,6 +38,9 @@ export async function handleLink({ link, source }) {
   const root = resolveSpaceRoot(sp, panes(), source, home());
   const rel = relativeToRoot(filePath, root);
   if (!rel) return "pass";
+
+  const on = source.machine ?? null;
+  if (!await isRegularFile(filePath, on)) return "pass";
 
   if (!sp.active) run("space.select", { id: sp.id });
   setShared(KEY.filesOpen, { space: sp.id, path: rel, line, col, at: Date.now() });

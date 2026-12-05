@@ -13,9 +13,17 @@ import { button, radiusOf } from "./button.js";
 // The space filter's rows, flush as T3's, and how many show before the list scrolls: the whole rows T3's 23rem holds.
 const SCOPE_ROW = 32, SCOPE_SHOWN = 9;
 
-export function inboxMatches(view) {
+export function inboxMatches(view, spList = null) {
   const q = view.search.value().toLowerCase();
-  return [{ id: null, name: "All spaces" }, ...spaces().filter((s) => s.id !== shared(KEY.home))].filter((s) => s.name.toLowerCase().includes(q));
+  const homeId = shared(KEY.home);
+  const list = spList ?? spaces();
+  const out = [];
+  if ("all spaces".includes(q)) out.push({ id: null, name: "All spaces" });
+  for (let i = 0; i < list.length; i++) {
+    const s = list[i];
+    if (s.id !== homeId && s.name.toLowerCase().includes(q)) out.push(s);
+  }
+  return out;
 }
 
 // A click shows that space alone; shift-click adds or removes it and keeps the menu open, as in T3.
@@ -32,14 +40,17 @@ export function pickInboxSpace(view, s, shift, cx) {
 export function inboxTop(view, t, model) {
   const { sp, ps, scope } = model;
   const lit = (id, color) => view.hot === id ? t.foreground : color;
+  const spById = new Map();
+  for (let i = 0; i < sp.length; i++) spById.set(sp[i].id, sp[i]);
   // A space's mark, as t3-spaces draws it.
-  const avatar = (id, name, size) => projectMark(sp.find((s) => s.id === id) ?? { name: name ?? "" }, size, t, ps);
+  const avatar = (id, name, size) => projectMark(spById.get(id) ?? { name: name ?? "" }, size, t, ps);
   // T3's top row: search on the left, then the space filter, new space and new tab.
   const asks = props()?.newMenu && machines().length > 1;
   const tool = (id, label, icon, fn, more) => tip(view, t, id, label, stop(view, t, id, button(t, id, { icon: `mods/t3-inbox/icons/${icon}.svg`, label, size: "sm", hot: view.hot === id })
     .on_hover(glow(view, id)).on_mouse_down("left", () => pressed(view)).on_click(fn), radiusOf("sm")), more);
   // The filter shows what it filters to: one avatar, two overlapping, or the plain filter icon.
-  const scoped = sp.filter((s) => scope.includes(s.id)), found = view.matches();
+  const scoped = scope.length ? sp.filter((s) => scope.includes(s.id)) : [];
+  const found = view.matches();
   if (view.scopeAt >= found.length) view.scopeAt = Math.max(0, found.length - 1);
   const choice = (s, i) => {
     const on = s.id ? scope.includes(s.id) : scope.length === 0;

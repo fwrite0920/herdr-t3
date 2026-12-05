@@ -62,24 +62,35 @@ const HALFTONE = new Set("·∙•⦁●");
 // by its place in this ramp, darkest last: in text cells, half as wide as tall, a dot would leave rows of stripes.
 // shortcut: the glyph's own outline is lost; draw letters as paths if someone imports a frame where it matters.
 const RAMP = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$";
+const INKED_CACHE = new Map();
 const inked = (g) => {
+  let hit = INKED_CACHE.get(g);
+  if (hit !== undefined) return hit;
   const at = RAMP.indexOf(g), t = at < 0 ? 0.6 : at / (RAMP.length - 1);
-  return [{ kind: "bar", cx: 0.5, cy: 0.5, r: round(0.12 + 0.3 * t), k: round(0.05 + 0.25 * t) }];
+  hit = [{ kind: "bar", cx: 0.5, cy: 0.5, r: round(0.12 + 0.3 * t), k: round(0.05 + 0.25 * t) }];
+  if (INKED_CACHE.size > 512) INKED_CACHE.clear();
+  INKED_CACHE.set(g, hit);
+  return hit;
 };
-const shapeOf = (g) => SHAPES.get(g) ?? (g.trim() === "" || g === "\u2800" ? [] : inked(g));
+const EMPTY_SHAPE = [];
+const shapeOf = (g) => {
+  const s = SHAPES.get(g);
+  if (s !== undefined) return s;
+  if (g === " " || g === "\u2800" || g.trim() === "") return EMPTY_SHAPE;
+  return inked(g);
+};
 
 // The colour SGR codes leave set: null (the default ink), { ansi: n } or { rgb: [r, g, b] }.
-function sgr(codes, color) {
-  const p = codes === "" ? [0] : codes.split(";").map(Number);
-  for (let i = 0; i < p.length; i++) {
+function sgrNums(p, len, color) {
+  for (let i = 0; i < len; i++) {
     const n = p[i];
     if (n === 0 || n === 39) color = null;
     else if (n >= 30 && n <= 37) color = { ansi: n - 30 };
     else if (n >= 90 && n <= 97) color = { ansi: n - 90 + 8 };
     else if (n === 38 || n === 48) {
       const own = n === 38;
-      if (p[i + 1] === 2) { if (own) color = { rgb: p.slice(i + 2, i + 5) }; i += 4; }
-      else if (p[i + 1] === 5) { if (own) color = xterm(p[i + 2]); i += 2; }
+      if (p[i + 1] === 2) { if (own) color = { rgb: [p[i + 2] ?? 0, p[i + 3] ?? 0, p[i + 4] ?? 0] }; i += 4; }
+      else if (p[i + 1] === 5) { if (own) color = xterm(p[i + 2] ?? 0); i += 2; }
     }
   }
   return color;
@@ -95,54 +106,105 @@ function xterm(n) {
 export function tintOf(color) {
   if (!color) return { tint: "foreground", step: 3 };
   if (color.ansi !== undefined) return { tint: `ansi${color.ansi}`, step: 3 };
-  const [r, g, b] = color.rgb;
-  const max = Math.max(r, g, b) / 255, min = Math.min(r, g, b) / 255, l = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  const rgb = color.rgb;
+  const r = rgb[0], g = rgb[1], b = rgb[2];
+  const R = r / 255, G = g / 255, B = b / 255;
+  const max = R > G ? (R > B ? R : B) : (G > B ? G : B);
+  const min = R < G ? (R < B ? R : B) : (G < B ? G : B);
+  const l = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
   const step = l < 0.12 ? 0 : l < 0.25 ? 1 : l < 0.5 ? 2 : 3;
   if (max === 0 || (max - min) / max < 0.18) return { tint: "foreground", step };
-  const [R, G, B] = [r, g, b].map((v) => v / 255), d = max - min;
+  const d = max - min;
   const hue = (max === R ? ((G - B) / d + 6) % 6 : max === G ? (B - R) / d + 2 : (R - G) / d + 4) * 60;
   const n = hue < 15 || hue >= 345 ? 1 : hue < 75 ? 3 : hue < 165 ? 2 : hue < 190 ? 6 : hue < 280 ? 4 : 5;
   return { tint: `ansi${l >= 0.45 ? n + 8 : n}`, step };
 }
 
-const round = (v) => +v.toFixed(3);
+const round = (v) => (v < 0 ? -Math.round(-v * 1000) / 1000 : Math.round(v * 1000) / 1000) || 0;
+
+// Emit a sorted flat array of [x0, y0, x1, y1, ...] coordinates as a single relative-move SVG path string.
+function emitDotPath(coords, r, aspect) {
+  const len = coords.length;
+  const parts = new Array(len >>> 1);
+  let xM = 0, yM = 0;
+  for (let i = 0, p = 0; i < len; i += 2, p++) {
+    const pxM = Math.round(coords[i] * 1000);
+    const pyM = Math.round(coords[i + 1] * 1000);
+    parts[p] = p === 0
+      ? `M${pxM / 1000} ${pyM / 1000}h0`
+      : `m${(pxM - xM) / 1000} ${(pyM - yM) / 1000}h0`;
+    xM = pxM;
+    yM = pyM;
+  }
+  return `<path stroke-width="${round(2 * r * aspect)}" d="${parts.join("")}"/>`;
+}
 
 // One tile's svg: dots as zero-length round-capped strokes a path per size, bars as short upright ones a path per size,
 // rectangles one filled path, lines one stroke.
 function svg(cells, aspect, box) {
-  const bySize = new Map(), bars = new Map(), rects = [], lines = [];
-  for (const c of cells) for (const s of shapeOf(c.g)) {
-    if (s.kind === "rect") rects.push([c, s]);
-    else if (s.kind === "line") lines.push([c, s]);
-    else if (s.kind === "bar") {
-      const key = `${s.r} ${s.k}`;
-      if (!bars.has(key)) bars.set(key, []);
-      bars.get(key).push(`M${round((c.column + s.cx) * aspect)} ${round(c.row + s.cy - s.k)}v${round(2 * s.k)}`);
-    } else {
-      if (!bySize.has(s.r)) bySize.set(s.r, []);
-      bySize.get(s.r).push([(c.column + s.cx) * aspect, c.row + s.cy]);
+  // Braille dots (r === 0.17) have 4 sub-rows per cell row; flushing sub-rows on row change keeps exact (y, x) order in O(D).
+  const brailleCoords = [];
+  const sub0 = [], sub1 = [], sub2 = [], sub3 = [];
+  let brailleRow = -1;
+  const flushBraille = () => {
+    if (sub0.length) { for (let i = 0; i < sub0.length; i++) brailleCoords.push(sub0[i]); sub0.length = 0; }
+    if (sub1.length) { for (let i = 0; i < sub1.length; i++) brailleCoords.push(sub1[i]); sub1.length = 0; }
+    if (sub2.length) { for (let i = 0; i < sub2.length; i++) brailleCoords.push(sub2[i]); sub2.length = 0; }
+    if (sub3.length) { for (let i = 0; i < sub3.length; i++) brailleCoords.push(sub3[i]); sub3.length = 0; }
+  };
+
+  /** @type {Map<number, number[]>} */
+  let otherDots = null;
+  /** @type {Map<string, { r: number, parts: string[] }>} */
+  let bars = null;
+  const rectParts = [];
+  const lineParts = [];
+
+  for (let ci = 0; ci < cells.length; ci++) {
+    const c = cells[ci], col = c.column, row = c.row, shapes = c.shapes;
+    for (let si = 0; si < shapes.length; si++) {
+      const s = shapes[si];
+      if (s.kind === "dot") {
+        if (s.r === 0.17) {
+          if (row !== brailleRow) { flushBraille(); brailleRow = row; }
+          const x = (col + s.cx) * aspect, y = row + s.cy;
+          if (s.cy === 0.125) { sub0.push(x, y); }
+          else if (s.cy === 0.375) { sub1.push(x, y); }
+          else if (s.cy === 0.625) { sub2.push(x, y); }
+          else { sub3.push(x, y); }
+        } else {
+          if (!otherDots) otherDots = new Map();
+          let arr = otherDots.get(s.r);
+          if (!arr) { arr = []; otherDots.set(s.r, arr); }
+          arr.push((col + s.cx) * aspect, row + s.cy);
+        }
+      } else if (s.kind === "rect") {
+        const wA = round(s.w * aspect);
+        rectParts.push(`M${round((col + s.x) * aspect)} ${round(row + s.y)}h${wA}v${round(s.h)}h${-wA}z`);
+      } else if (s.kind === "line") {
+        lineParts.push(`M${round((col + s.x1) * aspect)} ${round(row + s.y1)}L${round((col + s.x2) * aspect)} ${round(row + s.y2)}`);
+      } else if (s.kind === "bar") {
+        if (!bars) bars = new Map();
+        const key = `${s.r} ${s.k}`;
+        let entry = bars.get(key);
+        if (!entry) { entry = { r: s.r, parts: [] }; bars.set(key, entry); }
+        entry.parts.push(`M${round((col + s.cx) * aspect)} ${round(row + s.cy - s.k)}v${round(2 * s.k)}`);
+      }
     }
   }
-  const paths = [...bySize].map(([r, at]) => {
-    // Each dot moves from the last, rows in order: short relative numbers keep a file about a third of absolute ones.
-    at.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
-    let d = "", x = 0, y = 0;
-    for (const [n, [cx, cy]] of at.entries()) {
-      const px = round(cx), py = round(cy);
-      d += n === 0 ? `M${px} ${py}h0` : `m${round(px - x)} ${round(py - y)}h0`;
-      x = px; y = py;
-    }
-    return `<path stroke-width="${round(2 * r * aspect)}" d="${d}"/>`;
-  });
-  for (const [key, d] of bars) paths.push(`<path stroke-width="${round(2 * Number(key.split(" ")[0]) * aspect)}" d="${d.join("")}"/>`);
-  if (rects.length) {
-    const d = rects.map(([c, s]) => `M${round((c.column + s.x) * aspect)} ${round(c.row + s.y)}h${round(s.w * aspect)}v${round(s.h)}h${round(-s.w * aspect)}z`).join("");
-    paths.push(`<path fill="#000" stroke="none" d="${d}"/>`);
+  flushBraille();
+
+  const paths = [];
+  if (brailleCoords.length) paths.push(emitDotPath(brailleCoords, 0.17, aspect));
+  if (otherDots) {
+    for (const [r, coords] of otherDots) paths.push(emitDotPath(coords, r, aspect));
   }
-  if (lines.length) {
-    const d = lines.map(([c, s]) => `M${round((c.column + s.x1) * aspect)} ${round(c.row + s.y1)}L${round((c.column + s.x2) * aspect)} ${round(c.row + s.y2)}`).join("");
-    paths.push(`<path stroke-width="${WEIGHT}" d="${d}"/>`);
+  if (bars) {
+    for (const entry of bars.values()) paths.push(`<path stroke-width="${round(2 * entry.r * aspect)}" d="${entry.parts.join("")}"/>`);
   }
+  if (rectParts.length) paths.push(`<path fill="#000" stroke="none" d="${rectParts.join("")}"/>`);
+  if (lineParts.length) paths.push(`<path stroke-width="${WEIGHT}" d="${lineParts.join("")}"/>`);
+
   const { x0, y0, x1, y1 } = box;
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${x0} ${y0} ${round(x1 - x0)} ${y1 - y0}" fill="none" stroke="#000" stroke-linecap="round">${paths.join("")}</svg>\n`;
 }
@@ -154,43 +216,105 @@ function svg(cells, aspect, box) {
  * square dot cells, any other its text cells, a 0.6em advance over a 1.2em line.
  */
 export function* convert(text, aspect) {
-  const lines = text.replace(/\r/g, "").split("\n");
-  while (lines.length && lines.at(-1) === "") lines.pop();
-  const cells = [];
-  let color = null, columns = 0;
-  for (const [row, l] of lines.entries()) {
-    let column = 0;
-    for (const m of l.matchAll(/\x1b\[([0-9;]*)m|\x1b\[[0-9;?]*[A-Za-z]|([^\x1b])/gu)) {
-      if (m[1] !== undefined) color = sgr(m[1], color);
-      else if (m[2] !== undefined) {
-        if (shapeOf(m[2]).length) cells.push({ row, column, g: m[2], color });
-        column += 1;
-      }
-    }
-    columns = Math.max(columns, column);
-    if (row % 16 === 15) yield null;
-  }
-  aspect ??= cells.length && cells.every((c) => HALFTONE.has(c.g)) ? 1 : 0.5;
+  const lines = text.indexOf("\r") >= 0 ? text.replace(/\r/g, "").split("\n") : text.split("\n");
+  while (lines.length && lines[lines.length - 1] === "") lines.pop();
   const layers = new Map();
-  for (const c of cells) {
-    const { tint, step } = tintOf(c.color), key = `${tint}-${step}`;
-    if (!layers.has(key)) layers.set(key, { tint, step, cells: [] });
-    layers.get(key).cells.push(c);
+  const getLayer = (key, tint, step) => {
+    let layer = layers.get(key);
+    if (!layer) { layer = { tint, step, cells: [] }; layers.set(key, layer); }
+    return layer;
+  };
+  const sgrBuf = new Int32Array(16);
+  let color = null, colorTint = { tint: "foreground", step: 3 }, colorKey = "foreground-3";
+  let curLayer = null;
+  let columns = 0, totalCells = 0, allHalftone = true;
+  for (let row = 0; row < lines.length; row++) {
+    const l = lines[row], len = l.length;
+    let column = 0;
+    for (let i = 0; i < len;) {
+      const c = l.charCodeAt(i);
+      if (c === 0x1b) {
+        if (i + 1 < len && l.charCodeAt(i + 1) === 0x5b) { // '['
+          let j = i + 2;
+          let isSgr = true, num = 0, hasDigit = false, sgrLen = 0;
+          while (j < len) {
+            const ch = l.charCodeAt(j);
+            if (ch >= 48 && ch <= 57) { num = num * 10 + (ch - 48); hasDigit = true; j++; }
+            else if (ch === 59) { // ';'
+              if (sgrLen < 16) sgrBuf[sgrLen++] = hasDigit ? num : 0;
+              num = 0; hasDigit = false; j++;
+            } else if (ch === 63) { // '?'
+              isSgr = false; j++;
+            } else if ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)) {
+              if (ch === 109 && isSgr) { // 'm'
+                if (sgrLen < 16) sgrBuf[sgrLen++] = hasDigit ? num : 0;
+                const nextColor = sgrNums(sgrBuf, sgrLen, color);
+                if (nextColor !== color) {
+                  color = nextColor;
+                  colorTint = tintOf(color);
+                  colorKey = `${colorTint.tint}-${colorTint.step}`;
+                  curLayer = null;
+                }
+              }
+              j++;
+              break;
+            } else {
+              break;
+            }
+          }
+          i = j;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      let g;
+      if (c >= 0xd800 && c <= 0xdbff && i + 1 < len) {
+        g = l.slice(i, i + 2);
+        i += 2;
+      } else {
+        g = l[i];
+        i++;
+      }
+      const shapes = shapeOf(g);
+      if (shapes.length) {
+        if (allHalftone && !HALFTONE.has(g)) allHalftone = false;
+        if (!curLayer) curLayer = getLayer(colorKey, colorTint.tint, colorTint.step);
+        curLayer.cells.push({ row, column, shapes });
+        totalCells++;
+      }
+      column++;
+    }
+    if (column > columns) columns = column;
+    if ((row & 15) === 15) yield null;
   }
+  aspect ??= totalCells > 0 && allHalftone ? 1 : 0.5;
   yield null;
-  for (const [key, { tint, step, cells: mine }] of [...layers].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+  const sortedLayers = [...layers].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  for (let li = 0; li < sortedLayers.length; li++) {
+    const [key, { tint, step, cells: mine }] = sortedLayers[li];
     const opacity = step === 3 && tint === "foreground" ? 1 : STEPS[step];
     const groups = new Map();
-    for (const c of mine) {
-      const t = `${Math.floor((c.column * aspect) / TILE)}-${Math.floor(c.row / TILE)}`;
-      if (!groups.has(t)) groups.set(t, []);
-      groups.get(t).push(c);
+    for (let i = 0; i < mine.length; i++) {
+      const c = mine[i];
+      const tx = Math.floor((c.column * aspect) / TILE);
+      const ty = Math.floor(c.row / TILE);
+      const tKey = `${tx}-${ty}`;
+      let grp = groups.get(tKey);
+      if (!grp) {
+        grp = { cells: [c], x0: c.column, x1: c.column + 1, y0: c.row, y1: c.row + 1 };
+        groups.set(tKey, grp);
+      } else {
+        grp.cells.push(c);
+        if (c.column < grp.x0) grp.x0 = c.column;
+        if (c.column + 1 > grp.x1) grp.x1 = c.column + 1;
+        if (c.row < grp.y0) grp.y0 = c.row;
+        if (c.row + 1 > grp.y1) grp.y1 = c.row + 1;
+      }
     }
-    for (const [t, these] of groups) {
-      const box = these.reduce((b, c) => ({ x0: Math.min(b.x0, c.column), x1: Math.max(b.x1, c.column + 1), y0: Math.min(b.y0, c.row), y1: Math.max(b.y1, c.row + 1) }),
-        { x0: Infinity, x1: -Infinity, y0: Infinity, y1: -Infinity });
-      box.x0 = round(box.x0 * aspect); box.x1 = round(box.x1 * aspect);
-      yield { file: `${key}-${t}.svg`, svg: svg(these, aspect, box), tint, opacity, ...box };
+    for (const [tKey, grp] of groups) {
+      const box = { x0: round(grp.x0 * aspect), x1: round(grp.x1 * aspect), y0: grp.y0, y1: grp.y1 };
+      yield { file: `${key}-${tKey}.svg`, svg: svg(grp.cells, aspect, box), tint, opacity, ...box };
     }
   }
   return { width: round(columns * aspect), height: lines.length, aspect };
@@ -204,55 +328,84 @@ export function imageGrid(width, height) {
   return { columns, rows, width: columns * 2, height: rows * 4 };
 }
 
-const B64 = new Map([..."ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"].map((c, i) => [c.charCodeAt(0), i]));
+const B64_LUT = new Int8Array(128).fill(-1);
+{
+  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < chars.length; i++) B64_LUT[chars.charCodeAt(i)] = i;
+}
 
 /**
  * A BMP (as `sips` or ImageMagick write it: 24 or 32 bits, uncompressed, top-down or bottom-up), given as base64, to
  * RGBA. Yields `null` now and then; returns `{ width, height, rgba }`.
  */
 export function* decodeBmp(base64) {
-  const text = base64.replace(/[^A-Za-z0-9+/]/g, ""), bytes = new Uint8Array(Math.floor((text.length * 3) / 4));
-  let n = 0;
-  for (let i = 0; i + 1 < text.length; i += 4) {
-    const a = B64.get(text.charCodeAt(i)), b = B64.get(text.charCodeAt(i + 1));
-    const c = B64.get(text.charCodeAt(i + 2)), d = B64.get(text.charCodeAt(i + 3));
-    bytes[n++] = (a << 2) | (b >> 4);
-    if (c !== undefined) bytes[n++] = ((b & 15) << 4) | (c >> 2);
-    if (d !== undefined) bytes[n++] = ((c & 3) << 6) | d;
-    if (i % 65536 === 0) yield null;
+  const bLen = base64.length;
+  const bytes = new Uint8Array(((bLen * 3) >>> 2) + 4);
+  let n = 0, acc = 0, bitsHeld = 0;
+  for (let i = 0; i < bLen; i++) {
+    const code = base64.charCodeAt(i);
+    if (code < 128) {
+      const v = B64_LUT[code];
+      if (v >= 0) {
+        acc = (acc << 6) | v;
+        bitsHeld += 6;
+        if (bitsHeld >= 8) {
+          bitsHeld -= 8;
+          bytes[n++] = (acc >> bitsHeld) & 255;
+        }
+      }
+    }
+    if ((i & 65535) === 65535) yield null;
   }
   const u32 = (at) => bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24);
   if (bytes[0] !== 0x42 || bytes[1] !== 0x4d) throw new Error("not a BMP");
   const data = u32(10), width = u32(18), signed = u32(22), bits = bytes[28] | (bytes[29] << 8), compression = u32(30);
   if ((bits !== 24 && bits !== 32) || (compression !== 0 && compression !== 3)) throw new Error(`a ${bits}-bit BMP, compression ${compression}`);
-  const height = Math.abs(signed), stride = Math.ceil((bits * width) / 32) * 4, step = bits / 8, rgba = new Uint8Array(width * height * 4);
+  const height = Math.abs(signed), stride = Math.ceil((bits * width) / 32) * 4, step = bits >>> 3, rgba = new Uint8Array(width * height * 4);
+  let to = 0;
   for (let y = 0; y < height; y++) {
-    const from = data + (signed < 0 ? y : height - 1 - y) * stride;
+    let at = data + (signed < 0 ? y : height - 1 - y) * stride;
     for (let x = 0; x < width; x++) {
-      const at = from + x * step, to = (y * width + x) * 4;
-      rgba[to] = bytes[at + 2]; rgba[to + 1] = bytes[at + 1]; rgba[to + 2] = bytes[at]; rgba[to + 3] = 255;
+      rgba[to] = bytes[at + 2];
+      rgba[to + 1] = bytes[at + 1];
+      rgba[to + 2] = bytes[at];
+      rgba[to + 3] = 255;
+      at += step;
+      to += 4;
     }
-    if (y % 64 === 63) yield null;
+    if ((y & 63) === 63) yield null;
   }
   return { width, height, rgba };
 }
 
+const LEVELS_CACHE = new WeakMap();
+
 // Studio's autoLevels for an image: tones stretched so 0.5% of them clip at each end.
-function* imageLevels({ width, height, rgba }) {
-  const tones = new Float32Array(width * height), bins = new Uint32Array(256);
-  for (let i = 0; i < tones.length; i++) {
-    const t = (0.2126 * rgba[i * 4] + 0.7152 * rgba[i * 4 + 1] + 0.0722 * rgba[i * 4 + 2]) / 255;
-    tones[i] = t;
-    bins[Math.min(255, Math.round(t * 255))]++;
+function* imageLevels(pixels) {
+  const cached = LEVELS_CACHE.get(pixels);
+  if (cached) return cached;
+  const { width, height, rgba } = pixels;
+  const total = width * height;
+  const tones = new Float32Array(total), bins = new Uint32Array(256);
+  const inv255 = 1 / 255;
+  for (let i = 0, p = 0; i < total; i++, p += 4) {
+    const lum = 0.2126 * rgba[p] + 0.7152 * rgba[p + 1] + 0.0722 * rgba[p + 2];
+    tones[i] = lum * inv255;
+    const bin = Math.round(lum);
+    bins[bin > 255 ? 255 : bin]++;
   }
   yield null;
-  const clip = Math.floor((tones.length * 0.5) / 100);
+  const clip = Math.floor((total * 0.5) / 100);
   let low = 0, high = 255;
   for (let seen = 0; low < 255; low++) if ((seen += bins[low]) > clip) break;
   for (let seen = 0; high > 0; high--) if ((seen += bins[high]) > clip) break;
   const from = high > low ? low / 255 : 0, scale = high > low ? 255 / (high - low) : 1;
-  return { tones, from, scale };
+  const res = { tones, from, scale };
+  LEVELS_CACHE.set(pixels, res);
+  return res;
 }
+
+const BRAILLE_GLYPHS = Array.from({ length: 256 }, (_, m) => String.fromCodePoint(0x2800 + m));
 
 /**
  * Pixels on an `imageGrid` as asciicn's mapTones draws an image in Braille and true colour (lib/ascii/frame.ts):
@@ -263,27 +416,47 @@ export function* brailleAns(pixels) {
   const { width, height, rgba } = pixels;
   const { tones, from, scale } = yield* imageLevels(pixels);
   // Averages rounded as asciicn's colour bytes are, by a clamped array: half to even.
-  const columns = width / 2, rows = height / 4, lines = [], avg = new Uint8ClampedArray(3);
+  const columns = width >>> 1, rows = height >>> 2, lines = new Array(rows), avg = new Uint8ClampedArray(3);
+  const thresh = from + 0.5 / scale;
+  const w1 = width, w2 = width * 2, w3 = width * 3;
   for (let row = 0; row < rows; row++) {
-    let line = "", current = "";
+    const parts = [];
+    let hasColor = false, curR = -1, curG = -1, curB = -1;
+    const rowBase = row * 4 * width;
     for (let column = 0; column < columns; column++) {
-      let mask = 0, r = 0, g = 0, b = 0;
-      for (let dy = 0; dy < 4; dy++) for (let dx = 0; dx < 2; dx++) {
-        const i = (row * 4 + dy) * width + column * 2 + dx;
-        if ((tones[i] - from) * scale > 0.5) mask |= BRAILLE_BITS[dy][dx];
-        r += rgba[i * 4]; g += rgba[i * 4 + 1]; b += rgba[i * 4 + 2];
+      const i0 = rowBase + (column << 1);
+      const i1 = i0 + w1, i2 = i0 + w2, i3 = i0 + w3;
+      let mask = 0;
+      if (tones[i0] > thresh) mask |= 0x01;
+      if (tones[i0 + 1] > thresh) mask |= 0x08;
+      if (tones[i1] > thresh) mask |= 0x02;
+      if (tones[i1 + 1] > thresh) mask |= 0x10;
+      if (tones[i2] > thresh) mask |= 0x04;
+      if (tones[i2 + 1] > thresh) mask |= 0x20;
+      if (tones[i3] > thresh) mask |= 0x40;
+      if (tones[i3 + 1] > thresh) mask |= 0x80;
+      if (!mask) { parts.push(" "); continue; }
+      const p0 = i0 << 2, p1 = i1 << 2, p2 = i2 << 2, p3 = i3 << 2;
+      const r = rgba[p0] + rgba[p0 + 4] + rgba[p1] + rgba[p1 + 4] + rgba[p2] + rgba[p2 + 4] + rgba[p3] + rgba[p3 + 4];
+      const g = rgba[p0 + 1] + rgba[p0 + 5] + rgba[p1 + 1] + rgba[p1 + 5] + rgba[p2 + 1] + rgba[p2 + 5] + rgba[p3 + 1] + rgba[p3 + 5];
+      const b = rgba[p0 + 2] + rgba[p0 + 6] + rgba[p1 + 2] + rgba[p1 + 6] + rgba[p2 + 2] + rgba[p2 + 6] + rgba[p3 + 2] + rgba[p3 + 6];
+      avg[0] = r * 0.125; avg[1] = g * 0.125; avg[2] = b * 0.125;
+      const ar = avg[0], ag = avg[1], ab = avg[2];
+      if (!hasColor || ar !== curR || ag !== curG || ab !== curB) {
+        parts.push(`\x1b[38;2;${ar};${ag};${ab}m`);
+        hasColor = true; curR = ar; curG = ag; curB = ab;
       }
-      if (!mask) { line += " "; continue; }
-      avg[0] = r / 8; avg[1] = g / 8; avg[2] = b / 8;
-      const code = `\x1b[38;2;${avg[0]};${avg[1]};${avg[2]}m`;
-      if (code !== current) { line += code; current = code; }
-      line += String.fromCodePoint(0x2800 + mask);
+      parts.push(BRAILLE_GLYPHS[mask]);
     }
-    lines.push(line + (current ? "\x1b[0m" : ""));
-    if (row % 16 === 15) yield null;
+    if (hasColor) parts.push("\x1b[0m");
+    lines[row] = parts.join("");
+    if ((row & 15) === 15) yield null;
   }
   return lines.join("\n") + "\n";
 }
+
+const DOT_CHARS = "·∙•⦁●";
+const QUAD_CHARS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█";
 
 /** The same image grid as Braille, spatial quadrants, or 2×2-pixel square halftone cells, all in truecolour `.ans`. */
 export function* imageAns(pixels, style = "braille") {
@@ -291,28 +464,70 @@ export function* imageAns(pixels, style = "braille") {
   if (style !== "blocks" && style !== "dots") throw new Error("unknown image style");
   const { width, height, rgba } = pixels;
   const { tones, from, scale } = yield* imageLevels(pixels);
-  const cellHeight = style === "dots" ? 2 : 4, lines = [], avg = new Uint8ClampedArray(3);
-  for (let row = 0; row < height / cellHeight; row++) {
-    let line = "", current = "";
-    for (let column = 0; column < width / 2; column++) {
-      const quadrants = [0, 0, 0, 0];
-      let r = 0, g = 0, b = 0;
-      for (let dy = 0; dy < cellHeight; dy++) for (let dx = 0; dx < 2; dx++) {
-        const i = (row * cellHeight + dy) * width + column * 2 + dx;
-        quadrants[Math.floor(dy / 2) * 2 + dx] += Math.max(0, Math.min(1, (tones[i] - from) * scale)) / 2;
-        r += rgba[i * 4]; g += rgba[i * 4 + 1]; b += rgba[i * 4 + 2];
+  const columns = width >>> 1, avg = new Uint8ClampedArray(3);
+  const clamp01 = (v) => (v <= 0 ? 0 : v >= 1 ? 1 : v);
+
+  if (style === "dots") {
+    const rows = height >>> 1, lines = new Array(rows);
+    for (let row = 0; row < rows; row++) {
+      const parts = [];
+      let hasColor = false, curR = -1, curG = -1, curB = -1;
+      const r0 = row * 2 * width, r1 = r0 + width;
+      for (let column = 0; column < columns; column++) {
+        const i0 = r0 + (column << 1), i1 = r1 + (column << 1);
+        const q0 = (clamp01((tones[i0] - from) * scale) + clamp01((tones[i1] - from) * scale)) * 0.5;
+        const q1 = (clamp01((tones[i0 + 1] - from) * scale) + clamp01((tones[i1 + 1] - from) * scale)) * 0.5;
+        const tone = (q0 + q1) * 0.5;
+        if (!(tone > 0)) { parts.push(" "); continue; }
+        const idx = Math.floor(tone * 5);
+        const glyph = DOT_CHARS[idx > 4 ? 4 : idx];
+        const p0 = i0 << 2, p1 = i1 << 2;
+        avg[0] = (rgba[p0] + rgba[p0 + 4] + rgba[p1] + rgba[p1 + 4]) * 0.25;
+        avg[1] = (rgba[p0 + 1] + rgba[p0 + 5] + rgba[p1 + 1] + rgba[p1 + 5]) * 0.25;
+        avg[2] = (rgba[p0 + 2] + rgba[p0 + 6] + rgba[p1 + 2] + rgba[p1 + 6]) * 0.25;
+        const ar = avg[0], ag = avg[1], ab = avg[2];
+        if (!hasColor || ar !== curR || ag !== curG || ab !== curB) {
+          parts.push(`\x1b[38;2;${ar};${ag};${ab}m`);
+          hasColor = true; curR = ar; curG = ag; curB = ab;
+        }
+        parts.push(glyph);
       }
-      const mask = quadrants.reduce((mask, tone, bit) => tone > 0.5 ? mask | (1 << bit) : mask, 0);
-      const tone = (quadrants[0] + quadrants[1]) / 2;
-      const glyph = style === "dots" ? (tone > 0 ? "·∙•⦁●"[Math.min(4, Math.floor(tone * 5))] : " ") : " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"[mask];
-      if (glyph === " ") { line += " "; continue; }
-      avg[0] = r / (cellHeight * 2); avg[1] = g / (cellHeight * 2); avg[2] = b / (cellHeight * 2);
-      const code = `\x1b[38;2;${avg[0]};${avg[1]};${avg[2]}m`;
-      if (code !== current) { line += code; current = code; }
-      line += glyph;
+      if (hasColor) parts.push("\x1b[0m");
+      lines[row] = parts.join("");
+      if ((row & 15) === 15) yield null;
     }
-    lines.push(line + (current ? "\x1b[0m" : ""));
-    if (row % 16 === 15) yield null;
+    return lines.join("\n") + "\n";
+  }
+
+  const rows = height >>> 2, lines = new Array(rows);
+  const w1 = width, w2 = width * 2, w3 = width * 3;
+  for (let row = 0; row < rows; row++) {
+    const parts = [];
+    let hasColor = false, curR = -1, curG = -1, curB = -1;
+    const rowBase = row * 4 * width;
+    for (let column = 0; column < columns; column++) {
+      const i0 = rowBase + (column << 1);
+      const i1 = i0 + w1, i2 = i0 + w2, i3 = i0 + w3;
+      const q0 = (clamp01((tones[i0] - from) * scale) + clamp01((tones[i1] - from) * scale)) * 0.5;
+      const q1 = (clamp01((tones[i0 + 1] - from) * scale) + clamp01((tones[i1 + 1] - from) * scale)) * 0.5;
+      const q2 = (clamp01((tones[i2] - from) * scale) + clamp01((tones[i3] - from) * scale)) * 0.5;
+      const q3 = (clamp01((tones[i2 + 1] - from) * scale) + clamp01((tones[i3 + 1] - from) * scale)) * 0.5;
+      const mask = (q0 > 0.5 ? 1 : 0) | (q1 > 0.5 ? 2 : 0) | (q2 > 0.5 ? 4 : 0) | (q3 > 0.5 ? 8 : 0);
+      if (!mask) { parts.push(" "); continue; }
+      const p0 = i0 << 2, p1 = i1 << 2, p2 = i2 << 2, p3 = i3 << 2;
+      avg[0] = (rgba[p0] + rgba[p0 + 4] + rgba[p1] + rgba[p1 + 4] + rgba[p2] + rgba[p2 + 4] + rgba[p3] + rgba[p3 + 4]) * 0.125;
+      avg[1] = (rgba[p0 + 1] + rgba[p0 + 5] + rgba[p1 + 1] + rgba[p1 + 5] + rgba[p2 + 1] + rgba[p2 + 5] + rgba[p3 + 1] + rgba[p3 + 5]) * 0.125;
+      avg[2] = (rgba[p0 + 2] + rgba[p0 + 6] + rgba[p1 + 2] + rgba[p1 + 6] + rgba[p2 + 2] + rgba[p2 + 6] + rgba[p3 + 2] + rgba[p3 + 6]) * 0.125;
+      const ar = avg[0], ag = avg[1], ab = avg[2];
+      if (!hasColor || ar !== curR || ag !== curG || ab !== curB) {
+        parts.push(`\x1b[38;2;${ar};${ag};${ab}m`);
+        hasColor = true; curR = ar; curG = ag; curB = ab;
+      }
+      parts.push(QUAD_CHARS[mask]);
+    }
+    if (hasColor) parts.push("\x1b[0m");
+    lines[row] = parts.join("");
+    if ((row & 15) === 15) yield null;
   }
   return lines.join("\n") + "\n";
 }

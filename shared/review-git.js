@@ -29,36 +29,52 @@ export async function readReview(cwd) {
   const top = await git(cwd, ["rev-parse", "--show-toplevel"]);
   if (top.code !== 0) return null;
   // File by file, as the page it opens lists them: plain status folds a new folder into one line.
-  const root = top.stdout.trim(), status = await git(root, ["status", "--porcelain=v2", "--branch", "--untracked-files=all"]);
+  const root = top.stdout.trim();
+  const [status, symRef] = await Promise.all([
+    git(root, ["status", "--porcelain=v2", "--branch", "--untracked-files=all"]),
+    git(root, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"]),
+  ]);
   if (status.code !== 0) return null;
   const review = { root, branch: null, upstream: null, base: null, baseRef: null, changed: 0, ahead: 0, behind: 0, unmerged: 0, newer: 0, gone: false };
-  let ab = false, lines = 0;
+  let ab = false, lines = 0, needsNet = false;
   for (const line of status.stdout.split("\n")) {
     if (line.startsWith("# branch.head ")) review.branch = line.slice(14);
     else if (line.startsWith("# branch.upstream ")) review.upstream = line.slice(18);
     else if (line.startsWith("# branch.ab ")) { ab = true; [review.ahead, review.behind] = line.slice(12).split(" ").map(n => Math.abs(parseInt(n, 10)) || 0); }
-    else if (line && !line.startsWith("#")) lines++;
+    else if (line && !line.startsWith("#")) {
+      lines++;
+      // Only staged changes, deletions, renames, or unmerged entries can cancel out or pair up as renames against HEAD.
+      if (!needsNet) {
+        const ch = line[0];
+        if (ch === "2" || ch === "u") needsNet = true;
+        else if (ch === "1" && (line[2] !== "." || line[3] === "D")) needsNet = true;
+      }
+    }
   }
-  review.changed = await changedFiles(root, lines);
   // git leaves out branch.ab when the upstream is set but gone, as after a merged PR's branch is deleted.
   review.gone = Boolean(review.upstream) && !ab;
   // The default branch as the CLI resolves it (resolveDefaultBranch): origin/HEAD, else main or master.
-  const originHead = (await git(root, ["symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD"])).stdout.trim();
+  const originHead = symRef.stdout.trim();
   const names = originHead ? [originHead.replace(/^origin\//, "")] : ["main", "master"];
-  for (const ref of names.flatMap(name => [`origin/${name}`, name])) {
-    const count = await git(root, ["rev-list", "--left-right", "--count", `${ref}...HEAD`]);
-    if (count.code !== 0) continue; // No such ref.
-    // `base` is the branch name; `baseRef` is what was compared, named in the label so a fork's stale origin/main reads as itself.
-    review.base = ref.replace(/^origin\//, "");
-    review.baseRef = ref;
-    // On the default branch or a detached HEAD the CLI opens its ref picker instead: nothing to show.
-    if (review.branch !== review.base && review.branch !== "(detached)") {
-      [review.newer, review.unmerged] = count.stdout.trim().split(/\s+/).map(n => parseInt(n, 10) || 0);
-      // A branch tracking the default branch: its ↑ is the same commits as N ahead of base.
-      if (review.upstream === `origin/${review.base}`) review.ahead = 0;
+  const changedPromise = needsNet ? changedFiles(root, lines) : Promise.resolve(lines);
+  const refsPromise = (async () => {
+    for (const ref of names.flatMap(name => [`origin/${name}`, name])) {
+      const count = await git(root, ["rev-list", "--left-right", "--count", `${ref}...HEAD`]);
+      if (count.code !== 0) continue; // No such ref.
+      // `base` is the branch name; `baseRef` is what was compared, named in the label so a fork's stale origin/main reads as itself.
+      review.base = ref.replace(/^origin\//, "");
+      review.baseRef = ref;
+      // On the default branch or a detached HEAD the CLI opens its ref picker instead: nothing to show.
+      if (review.branch !== review.base && review.branch !== "(detached)") {
+        [review.newer, review.unmerged] = count.stdout.trim().split(/\s+/).map(n => parseInt(n, 10) || 0);
+        // A branch tracking the default branch: its ↑ is the same commits as N ahead of base.
+        if (review.upstream === `origin/${review.base}`) review.ahead = 0;
+      }
+      break;
     }
-    break;
-  }
+  })();
+  const [changed] = await Promise.all([changedPromise, refsPromise]);
+  review.changed = changed;
   return review;
 }
 
@@ -66,20 +82,21 @@ export async function readReview(cwd) {
 // shortcut: the newest 200 commits and 20 branches, so search can't reach past them; read more if a repo needs it.
 // `unpushed`: the shas not on the upstream, for the menus' ↑.
 export async function readPicks(r) {
-  const [read, ahead] = await Promise.all([
-    // log.showSignature would add lines of its own.
-    git(r.root, ["log", "-200", "--no-show-signature", "--format=%H%x1f%s%x1f%ct%x1f%an", r.unmerged ? `${r.baseRef}..HEAD` : "HEAD"]),
-    // All of them: a menu commit can be past the first 200 to push, and one missing here reads as pushed.
-    r.upstream && !r.gone ? git(r.root, ["rev-list", `${r.upstream}..HEAD`]) : { code: 0, stdout: "" },
-  ]);
-  const commits = read.stdout.split("\n").filter(Boolean).map(line => { const [sha, subject, time, author] = line.split("\x1f"); return { sha, subject, time: Number(time) * 1000, author }; });
-  const unpushed = ahead.code === 0 ? ahead.stdout.split("\n").filter(Boolean) : [];
-  if (!r.baseRef) return { commits, branches: [], unpushed };
   // Each branch's last commit, upstream and worktree, and how far it is ahead of and behind the base, in the same call.
   // %(ahead-behind) is Git 2.41's: an older Git fails it, and the menu goes without counts.
   const fields = "%(refname:short)%1f%(contents:subject)%1f%(committerdate:unix)%1f%(authorname)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(worktreepath)";
   const refs = (format) => git(r.root, ["for-each-ref", "--sort=-committerdate", "--count=21", `--no-merged=${r.baseRef}`, `--format=${format}`, "refs/heads"]);
-  let listed = await refs(`${fields}%1f%(ahead-behind:${r.baseRef})`);
+  const [read, ahead, listedFirst] = await Promise.all([
+    // log.showSignature would add lines of its own.
+    git(r.root, ["log", "-200", "--no-show-signature", "--format=%H%x1f%s%x1f%ct%x1f%an", r.unmerged ? `${r.baseRef}..HEAD` : "HEAD"]),
+    // All of them: a menu commit can be past the first 200 to push, and one missing here reads as pushed.
+    r.upstream && !r.gone ? git(r.root, ["rev-list", `${r.upstream}..HEAD`]) : { code: 0, stdout: "" },
+    r.baseRef ? refs(`${fields}%1f%(ahead-behind:${r.baseRef})`) : null,
+  ]);
+  const commits = read.stdout.split("\n").filter(Boolean).map(line => { const [sha, subject, time, author] = line.split("\x1f"); return { sha, subject, time: Number(time) * 1000, author }; });
+  const unpushed = ahead.code === 0 ? ahead.stdout.split("\n").filter(Boolean) : [];
+  if (!r.baseRef) return { commits, branches: [], unpushed };
+  let listed = listedFirst;
   if (listed.code !== 0) listed = await refs(fields);
   const branches = listed.stdout.split("\n").map(line => line.split("\x1f")).filter(([name]) => name && name !== r.branch).slice(0, 20)
     .map(([name, subject, time, author, upstream, track, worktree, ab]) => {

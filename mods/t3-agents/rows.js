@@ -120,12 +120,16 @@ export function agentStatus(view, t, a, note = "", id) {
   return id ? tipMark(view, t, `${id}-mark`, label, el.id(id)) : el;
 }
 
-export function agentEntries(view, t, { list, all, shown, ps, now, viewing, byPriority, own, shownStatus, groups }) {
+export function agentEntries(view, t, { list, all, shown, ps, now, viewing, byPriority, own, shownStatus, groups, pinSet = new Set(view.pins) }) {
+  const spList = spaces();
+  const spaceById = new Map(spList.map((s) => [s.id, s]));
+  const paneById = new Map((ps ?? []).map((p) => [p.pane, p]));
+  const listByAddr = new Map(list.map((a) => [a.address, a]));
   const withKids = (a) => {
     const subs = agentTree(all, a.address);
     const r = { key: a.address, h: ROW + STACK, el: row(a, subs), ghost: () => row(a, subs, true) };
     // A sub-agent with no pane of its own isn't in agents(): it's placed by the agent it hangs from, and has no branch to name, as its folder may be another worktree.
-    const sub = (s) => ({ key: `sub-${s.t.address}`, h: ROW + STACK, el: agentSubRow(view, t, s, shown, (name, key) => details(list.find((x) => x.address === s.t.address) ?? { ...s.t, space: a.space, space_name: a.space_name }, name, key)), ghost: () => agentSubRow(view, t, s, shown, null, true) });
+    const sub = (s) => ({ key: `sub-${s.t.address}`, h: ROW + STACK, el: agentSubRow(view, t, s, shown, (name, key) => details(listByAddr.get(s.t.address) ?? { ...s.t, space: a.space, space_name: a.space_name }, name, key)), ghost: () => agentSubRow(view, t, s, shown, null, true) });
     if (!view.isFolded(a.address)) return [r, ...subs.map(sub)];
     // Folded, a sub-agent that needs the person still shows, hung straight from its parent.
     const stuck = subs.filter((s) => kidStatus(s.t, view.listed) === "blocked");
@@ -152,23 +156,29 @@ export function agentEntries(view, t, { list, all, shown, ps, now, viewing, byPr
   };
 
   // A row's detail is what the agent is on, as the inbox, tabs and pane headers name it.
-  const label = namer();
-  const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
+  const labelFn = namer(all, spList, list);
+  const labels = new Map();
+  const detail = new Map();
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i], lbl = labelFn(a);
+    labels.set(a.address, lbl);
+    detail.set(a.address, /^\d+$/.test(lbl) ? null : lbl);
+  }
   const seen = {};
   for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
   for (const a of list) {
-    if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
+    if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, labels.get(a.address));
   }
 
   // A row's details, as t3-inbox's and T3's thread card: on the row's right from its top. A control lit in the row speaks for itself instead.
   // `key`: a sub-agent with a pane is also listed on its own, and each of its rows goes by itself.
   const details = (a, name, key = a.address) => {
     const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
-    const branch = ps.find((p) => p.pane === a.pane)?.branch, pic = programIcon(a.program, 12, t.muted);
+    const branch = paneById.get(a.pane)?.branch, pic = programIcon(a.program, 12, t.muted);
     const up = view.details === key || view.detailsOut === key;
     return Popup.new(`details-${key}`, div()).absolute().top(-1).right(-1).size(1)
       .when(up, (pop) => pop.content(detailsCard(view, t, key, name, [
-        a.space_name && detailsLine(t, projectMark(spaces().find((s) => s.id === a.space) ?? { name: a.space_name }, 12, t, ps, true), a.space_name),
+        a.space_name && detailsLine(t, projectMark(spaceById.get(a.space) ?? { name: a.space_name }, 12, t, ps, true), a.space_name),
         machine && detailsLine(t, svg("mods/t3-agents/icons/server.svg").size(12).flex_none().text_color(t.muted), machine),
         branch && detailsLine(t, svg("mods/t3-agents/icons/git-branch.svg").size(12).flex_none().text_color(t.muted), branch),
         pic && detailsLine(t, div().flex_none().opacity(0.6).child(pic), a.program.name),
@@ -178,8 +188,9 @@ export function agentEntries(view, t, { list, all, shown, ps, now, viewing, byPr
   const row = (a, subs = [], ghost) => {
     const pic = programIcon(a.program, 16, t.foreground);
     const more = detail.get(a.address);
+    const lbl = labels.get(a.address) ?? labelFn(a);
     const st = shownStatus(a), on = viewing(a);
-    const isPinned = view.pins.includes(a.address);
+    const isPinned = pinSet.has(a.address);
     const pinId = `pin-${a.address}`, rowId = `ag-${a.address}`, iconId = `agent-fold-${a.address}`;
     // Hovered, or with the keyboard on the row or inside it.
     const offer = !ghost && (view.hovered === a.address || within(view, [rowId, pinId, `fold-${a.address}`]));
@@ -203,7 +214,7 @@ export function agentEntries(view, t, { list, all, shown, ps, now, viewing, byPr
     // A row leads with what the agent is on; an automatic tab number says nothing.
     // Without a space header above (priority, pinned) the space follows, dim, and gives way first.
     const full = byPriority || isPinned;
-    const name = full ? more ?? (a.space_name || label(a)) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
+    const name = full ? more ?? (a.space_name || lbl) : more ?? (/^\d+$/.test(lbl) ? a.program?.name || lbl : lbl);
     const where = full && more && a.space_name && a.space_name !== more ? a.space_name : null;
     // Its sub-agents' word, when it isn't its own, is marked as theirs.
     const fromKid = st !== "idle" && st !== own(a);
@@ -244,7 +255,7 @@ export function agentEntries(view, t, { list, all, shown, ps, now, viewing, byPr
     return stop(view, t, rowId, base
       .id(rowId)
       .transition("opacity", MOTION)
-      .role("button").accessibility_label(label(a) || a.program?.name || a.address)
+      .role("button").accessibility_label(lbl || a.program?.name || a.address)
       .when(!on, el => el.hover(s => s.bg(t.hover)).active(s => s.bg(t.selected)))
       .when([view.hovered, view.details, view.detailsOut].includes(a.address), (el) => el.child(details(a, name)))
       .on_hover((over, cx) => {

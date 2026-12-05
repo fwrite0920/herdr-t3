@@ -5,6 +5,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
+const { test } = require("node:test");
+const vm = require("node:vm");
 const { resolveTargets, normPath } = require("./resolve-agy-titles.cjs");
 
 assert.equal(normPath("file:///D:/Code/Personal/herdr-t3"), "d:/code/personal/herdr-t3");
@@ -52,3 +54,37 @@ try {
 }
 
 console.log("ok: resolve-agy-titles resolves Antigravity titles from conversation_summaries.db and history.jsonl.");
+
+test("the title scanner uses the guest-visible script with the guest home", async () => {
+  const main = fs.readFileSync(path.join(__dirname, "main.js"), "utf8")
+    .replace(/^import [^;]*;\r?\n/gm, "").replace("export default class", "class");
+  const appHome = "C:\\Users\\me\\App Home";
+  const guestScript = "/mnt/c/Users/me/App Home/mods/t3-tabs/resolve-agy-titles.cjs";
+  const guestHome = "/home/me";
+  const calls = [];
+  const titles = {};
+  const Tabs = vm.runInNewContext(`${main}\nTabs`, {
+    View: class {}, KEY: { agentTitles: "titles" },
+    window: () => ({ platform: "windows" }),
+    appHome: () => appHome, home: () => guestHome,
+    pathForWorkspace: async (path) => {
+      calls.push(["translate", path]);
+      return guestScript;
+    },
+    terminals: () => [{ address: "t1", cwd: "/home/me/project" }], panes: () => [],
+    agents: () => [{ address: "t1", program: { key: "agy" }, status: "working" }],
+    shared: (key) => titles[key], setShared: (key, data) => { titles[key] = data; },
+    exec: async (bin, [script, home, targets]) => {
+      calls.push([bin, script, home, JSON.parse(targets)]);
+      return { code: 0, stdout: '{"t1":"Guest title"}' };
+    },
+  });
+  let scan;
+  new Tabs().syncAgyTitles({ spawn: (job) => { scan = job(); } });
+  await scan;
+  assert.deepEqual(calls, [
+    ["translate", `${appHome}/mods/t3-tabs/resolve-agy-titles.cjs`],
+    ["node", guestScript, guestHome, [{ address: "t1", cwd: "/home/me/project", status: "working", turn: 0 }]],
+  ]);
+  assert.equal(titles.titles.t1, "Guest title");
+});

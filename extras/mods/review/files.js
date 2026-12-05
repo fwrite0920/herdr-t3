@@ -5,7 +5,7 @@ import { foldAllButton } from "./nav-column.js";
 import { PANE, checkMark } from "./controls.js";
 import { groupFiles } from "./rows.js";
 import { categoryIcon, criticalMark } from "./groups.js";
-import { fileMenuItems, agentFor, runCommon } from "./file-menu.js";
+import { fileMenuItems, agentFor, runCommon, wslMachine } from "./file-menu.js";
 import { spaces, window as appWindow } from "herdr";
 
 export const TREE = "review-files";
@@ -34,31 +34,51 @@ export function navHead(view, t) {
  */
 export function fileTree(view, t) {
   const mod = `mods/${PANE}`;
-  const checkbox = (id, files, label) => {
-    const done = files.filter(f => f.reviewed).length, state = !done ? "none" : done === files.length ? "all" : "some";
-    return checkMark(t, state).id(id).role("check_box").accessibility_label(`${label}: ${done} of ${files.length} reviewed`)
-      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => { cx.stop_propagation(); view.setReviewed(files, state !== "all", cx); });
+  const rows = treeOf(view), dirFiles = view.treeOf.dirFiles;
+  if (view.dirStats?.review !== view.review || view.dirStats.group !== view.groupKey || view.dirStats.marks !== view.marks || view.dirStats.closed !== view.dirsMoved) {
+    const counts = new Map();
+    for (const [key, paths] of dirFiles) {
+      let total = 0, done = 0;
+      for (let i = 0; i < paths.length; i++) {
+        const f = view.fileAt(paths[i]);
+        if (!f) continue;
+        total++;
+        if (f.reviewed) done++;
+      }
+      counts.set(key, { total, done });
+    }
+    view.dirStats = { review: view.review, group: view.groupKey, marks: view.marks, closed: view.dirsMoved, counts };
+  }
+  const counts = view.dirStats.counts;
+  const checkbox = (id, getFiles, total, done, label) => {
+    const state = !done ? "none" : done === total ? "all" : "some";
+    return checkMark(t, state).id(id).role("check_box").accessibility_label(`${label}: ${done} of ${total} reviewed`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click((_e, cx) => { cx.stop_propagation(); view.setReviewed(getFiles(), state !== "all", cx); });
   };
-  const rows = treeOf(view), ringed = view.handle.is_focused() && view.focusPath ? rows.findIndex(r => r.path === view.focusPath) : -1;
+  const ringed = view.handle.is_focused() && view.focusPath ? rows.findIndex(r => r.path === view.focusPath) : -1;
   // The file in front, wherever the list or a key put it, shows in the tree.
   if (view.revealedCurrent !== view.current) { view.revealedCurrent = view.current; if (view.current) revealRow(view, TREE, view.current); }
   const draw = (row, i) => {
     const focused = i === ringed;
     if (row.group) {
-      const g = row.group, files = groupFiles(g).map(path => view.fileAt(path)).filter(Boolean), critical = g.critical || g.children.some(c => c.critical);
+      const g = row.group, critical = g.critical || g.children.some(c => c.critical);
+      const stat = counts.get(`g:${g.key}`) ?? { total: 0, done: 0 };
+      const getFiles = () => groupFiles(g).map(path => view.fileAt(path)).filter(Boolean);
       // As the app's DiffGroupNavItem, in one 24 row: its category icon, title, critical mark and how many files.
       return treeRow(t, mod, row, `tree-g-${g.key}`, { focused, icon: categoryIcon(t, g.category, true),
-        leading: checkbox(`tree-gcheck-${g.key}`, files, g.label),
+        leading: checkbox(`tree-gcheck-${g.key}`, getFiles, stat.total, stat.done, g.label),
         trailing: h_flex().flex_none().gap(6).items_center()
           .when(critical, el => el.child(criticalMark(t, 14)))
-          .child(div().text_size(11).text_color(t.dim).child(String(files.length))) })
+          .child(div().text_size(11).text_color(t.dim).child(String(stat.total))) })
         .on_click((_e, cx) => { view.focusPath = null; pickGroup(view, row, cx); });
     }
     if (row.dir) {
-      const files = row.owner.files.filter(path => path.startsWith(`${row.real}/`)).map(path => view.fileAt(path)).filter(Boolean);
-      return treeRow(t, mod, row, `tree-d-${row.path}`, { focused, leading: checkbox(`tree-dcheck-${row.path}`, files, row.name) })
+      const paths = dirFiles.get(row.path) ?? [];
+      const stat = counts.get(row.path) ?? { total: 0, done: 0 };
+      const getFiles = () => paths.map(path => view.fileAt(path)).filter(Boolean);
+      return treeRow(t, mod, row, `tree-d-${row.path}`, { focused, leading: checkbox(`tree-dcheck-${row.path}`, getFiles, stat.total, stat.done, row.name) })
         .on_click((_e, cx) => { view.focusPath = null; toggleDir(view, row.path, cx); })
-        .on_mouse_down("right", () => { view.menuFor = { path: row.real, files: files.map(f => f.path), dir: true }; });
+        .on_mouse_down("right", () => { view.menuFor = { path: row.real, files: getFiles().map(f => f.path), dir: true }; });
     }
     // A removed file has no box: its slot stays, so the icons line up.
     if (row.missing) return treeRow(t, mod, row, `tree-m-${row.path}`, { focused, dim: true, struck: true, leading: div().size(16).flex_none() });
@@ -100,15 +120,32 @@ export function reviewEntries(top) {
 // The tree's rows, made again only for another read or group, or a folder opened or closed.
 export function treeOf(view) {
   if (view.treeOf?.review !== view.review || view.treeOf.group !== view.groupKey || view.treeOf.closed !== view.dirsMoved) {
-    const kids = reviewEntries(view.group());
+    const top = view.group();
+    const kids = reviewEntries(top);
+    const dirFiles = new Map();
+    const indexGroup = (g, prefix) => {
+      if (!g) return;
+      dirFiles.set(`g:${g.key}`, groupFiles(g));
+      for (let i = 0; i < g.files.length; i++) {
+        const p = g.files[i];
+        for (let at = p.indexOf("/"); at > 0; at = p.indexOf("/", at + 1)) {
+          const d = prefix ? `${prefix}/${p.slice(0, at)}` : p.slice(0, at);
+          let arr = dirFiles.get(d);
+          if (!arr) { arr = []; dirFiles.set(d, arr); }
+          arr.push(p);
+        }
+      }
+      for (let i = 0; i < g.children.length; i++) indexGroup(g.children[i], `group:${g.children[i].key}`);
+    };
+    if (top) indexGroup(top, "");
     view.treeOf = { review: view.review, group: view.groupKey, closed: view.dirsMoved, dirs: [...kids.keys()].filter(Boolean),
-      rows: treeRows(rel => kids.get(rel) ?? [], path => isOpen(view, path)) };
+      dirFiles, rows: treeRows(rel => kids.get(rel) ?? [], path => isOpen(view, path)) };
   }
   return view.treeOf.rows;
 }
 
 // Folders start folded, as Files'; a subgroup's row (`group:<key>`) open. `flipped` holds the rows turned from that.
-export const isOpen = (view, path) => /^group:[^/]*$/.test(path) !== view.flipped.has(path);
+export const isOpen = (view, path) => (path.startsWith("group:") && path.indexOf("/", 6) === -1) !== view.flipped.has(path);
 export function setOpen(view, path, open) {
   if (isOpen(view, path) === open) return false;
   view.flipped.has(path) ? view.flipped.delete(path) : view.flipped.add(path);
@@ -142,7 +179,7 @@ export function menuItems(view, target) {
   const rel = folder && abs.startsWith(`${folder}/`) ? abs.slice(folder.length + 1) : target.path;
   const files = target.files.map(path => view.fileAt(path)).filter(Boolean), reviewed = files.length > 0 && files.every(f => f.reviewed);
   const agent = agentFor(view.space), platform = appWindow()?.platform;
-  return fileMenuItems({ page: "review", dir: target.dir, platform, agent, reviewed }).map(it => ({ ...it,
+  return fileMenuItems({ page: "review", dir: target.dir, platform, agent, reviewed, wsl: platform === "windows" && wslMachine(null) }).map(it => ({ ...it,
     hint: it.id === "mention" ? agent.program?.name ?? "" : "",
     run: (cx) => {
       if (it.id === "review" || it.id === "unreview") view.setReviewed(files, it.id === "review", cx);

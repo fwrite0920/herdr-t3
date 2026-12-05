@@ -68,17 +68,15 @@ export function resolveLinkPath(link, source, rest) {
 
 // Mirror t3-files's resolveRoot so clicked files map cleanly into the active space's Files root.
 export function resolveSpaceRoot(sp, ps, source = null, homeDir = "") {
-  const tabs = new Set((sp?.tabs ?? []).map((c) => c.id));
-  const sourcePane = source?.pane ? ps?.find((p) => p.pane === source.pane && p.cwd) : null;
-  const activeTab = (sp?.tabs ?? []).find((t) => t.active)?.id;
-  const activeTabPane = activeTab ? ps?.find((p) => p.tab === activeTab && p.cwd) : null;
-  const paneCwd = normPath(
-    source?.cwd ||
-    sourcePane?.cwd ||
-    activeTabPane?.cwd ||
-    ps?.find((p) => tabs.has(p.tab) && p.cwd)?.cwd ||
-    ""
-  );
+  let rawCwd = source?.cwd || "";
+  if (!rawCwd && ps?.length) {
+    const tabs = new Set((sp?.tabs ?? []).map((c) => c.id));
+    const sourcePane = source?.pane ? ps.find((p) => p.pane === source.pane && p.cwd) : null;
+    const activeTab = (sp?.tabs ?? []).find((t) => t.active)?.id;
+    const activeTabPane = !sourcePane?.cwd && activeTab ? ps.find((p) => p.tab === activeTab && p.cwd) : null;
+    rawCwd = sourcePane?.cwd || activeTabPane?.cwd || ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || "";
+  }
+  const paneCwd = normPath(rawCwd);
   const spaceFolder = normPath(sp?.folder || "");
   const userHome = normPath(homeDir || "");
 

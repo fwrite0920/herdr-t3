@@ -14,6 +14,7 @@ import { TREE_ROW, treeRows, rowAt, treeKey, treeList, treeRow, revealRow, sortE
 import { withTopNav, navToggle, foldAllButton, ghostButton, navOpen, setNavOpen, holdWidth } from "./nav-column.js";
 import { fileMenuItems, fileMenuView, agentFor, runCommon, mention, wslMachine, copyWindowsPath } from "./file-menu.js";
 import { button as drawButton } from "./button.js";
+import { localWsl, pathForWorkspace, windowsWorkspace } from "./workspace.js";
 import { KEY, migratePagePrefs, wrapLines, setWrapLines } from "./store.js";
 import { loadingState, emptyState, errorBar } from "./panel-states.js";
 import { LIST, IGNORED, PROBE, REMOTE_SEARCH, RANKED, join, parentOf, nameOf, ancestors, parseListing, parseStatus, parseIgnored, markIgnored, folderEntries, terms, narrows,
@@ -45,7 +46,13 @@ const MARKDOWN = "t3-files.markdown"; // "code" once someone picked it; Preview 
 const GIT = ["--no-optional-locks", "-c", "core.fsmonitor=false"]; // keep reads from updating the index or filesystem-monitor state
 
 const count = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
-const lineCount = (text) => (text ? text.split("\n").length - Number(text.endsWith("\n")) : 0);
+const lineCount = (text) => {
+  if (!text) return 0;
+  let n = 0;
+  const len = text.length;
+  for (let i = 0; i < len; i++) if (text.charCodeAt(i) === 10) n++;
+  return text.charCodeAt(len - 1) === 10 ? n : n + 1;
+};
 const zoom = () => Number(settings()?.zoom) || 1;
 const RECENT_MAX = 6;
 const psQuote = (s) => String(s).replace(/['‘’‚‛]/g, "$&$&");
@@ -55,7 +62,7 @@ const decodeBase64 = (b64) => {
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes;
 };
-const utf8Bytes = (text) => (typeof Buffer === "function" ? Buffer.from(text, "utf8").length : text.length);
+const utf8Bytes = (text) => (typeof Buffer === "function" ? ((/** @type {any} */ (Buffer)).byteLength?.(text, "utf8") ?? Buffer.from(text, "utf8").length) : text.length);
 const trimHeadPreview = (text) => {
   const cut = text.lastIndexOf("\n");
   return cut > 0 ? text.slice(0, cut + 1) : text;
@@ -111,8 +118,14 @@ export default class Files extends View {
     this.awake = null; this.gen = 0;
     cx.spawn(async () => {
       const cacheDir = `${appHome()}/${CACHE}`;
-      if (window()?.platform === "windows") await exec("powershell", ["-NoProfile", "-Command", `if (Test-Path -LiteralPath '${cacheDir.replace(/'/g, "''")}') { Remove-Item -Recurse -Force -LiteralPath '${cacheDir.replace(/'/g, "''")}' }`]).catch(() => null);
-      else await exec("rm", ["-rf", cacheDir]).catch(() => null);
+      const fsAny = /** @type {any} */ (fs);
+      if (typeof fsAny.rm === "function") {
+        await fsAny.rm(cacheDir, { recursive: true, force: true }).catch(() => null);
+      } else if (window()?.platform === "windows") {
+        await exec("powershell.exe", ["-NoProfile", "-Command", `if (Test-Path -LiteralPath '${cacheDir.replace(/'/g, "''")}') { Remove-Item -Recurse -Force -LiteralPath '${cacheDir.replace(/'/g, "''")}' }`]).catch(() => null);
+      } else {
+        await exec("rm", ["-rf", cacheDir]).catch(() => null);
+      }
     });
     // A hidden copy isn't drawn, so this is what sees it go out of view.
     cx.timer.every(1000, (cx) => { this.sync(cx); this.poll(cx); });
@@ -245,13 +258,13 @@ export default class Files extends View {
 
   // It works only while it shows: the page in the open panel, the window in front, for the active space. Shown, it reads at
   // once; hidden, answers still under way are dropped and nothing more is asked. A closed space's state goes.
-  sync(cx) {
-    const all = spaces(), sp = all.find((s) => s.active);
+  sync(cx, activeSpace = undefined) {
+    const all = spaces(), sp = activeSpace !== undefined ? activeSpace : all.find((s) => s.active);
     for (const [id, st] of this.states) if (!all.some((s) => s.id === id)) { this.drop(st); this.states.delete(id); }
     const st = sp && this.shown() ? this.stateFor(sp) : null;
-    if (st === this.awake) return;
+    if (st === this.awake) return st;
     this.awake = st; this.gen++;
-    if (!st?.root) { this.stopWatch(); return; }
+    if (!st?.root) { this.stopWatch(); return st; }
     this.watchLocal(st, cx);
     if (st.git === undefined) this.load(st, cx); else this.recheck(st, cx);
     if (this.pendingOpen?.id === st.id) {
@@ -260,6 +273,7 @@ export default class Files extends View {
       this.open(st, p, cx, false, target ?? null);
       this.reveal(st, p, cx);
     }
+    return st;
   }
 
   // The page in the open panel, the window in front.
@@ -311,6 +325,8 @@ export default class Files extends View {
     const fresh = this.fresh(st, "status");
     const r = await exec("git", [...GIT, "status", "--porcelain=v2", "-z", "--untracked-files=all"], { cwd: st.git.top, on: st.on }).catch(() => null);
     if (r?.code !== 0 || !fresh()) return;
+    if (st._lastStatusOut === r.stdout) return;
+    st._lastStatusOut = r.stdout;
     Object.assign(st, parseStatus(r.stdout, st.git.prefix));
     this.changed(st);
   }
@@ -320,7 +336,7 @@ export default class Files extends View {
     if (!fresh()) return;
     const inIgnored = [rel, ...ancestors(rel)].some((p) => p && st.ignored.has(p));
 
-    if (!st.on && window()?.platform === "windows") {
+    if (windowsWorkspace(st.on)) {
       let entries = null;
       try {
         const items = await fs.readdir(dir, { withFileTypes: true });
@@ -354,11 +370,14 @@ export default class Files extends View {
       if (st.git && !inIgnored && entries.length) {
         const paths = entries.map((e) => (rel ? `${rel}/` : "") + e.name + (e.dir ? "/" : ""));
         const applyIgnore = async () => {
-          const found = new Set();
+          const chunks = [];
           // Batch -z calls to avoid Windows 32KB argv limit and handle non-ASCII/spaced names without octal quoting.
-          for (let i = 0; i < paths.length; i += 100) {
-            const igRes = await exec("git", ["check-ignore", "-z", "--", ...paths.slice(i, i + 100)], { cwd: st.root }).catch(() => null);
-            if (!fresh()) return;
+          for (let i = 0; i < paths.length; i += 100) chunks.push(paths.slice(i, i + 100));
+          const results = await Promise.all(chunks.map((chunk) =>
+            limited(() => exec("git", ["check-ignore", "-z", "--", ...chunk], { cwd: st.root }).catch(() => null))));
+          if (!fresh()) return;
+          const found = new Set();
+          for (const igRes of results) {
             if (igRes?.stdout) {
               for (const p of parseIgnored(igRes.stdout)) found.add(p.replace(/[/\\]+$/, ""));
             }
@@ -444,7 +463,8 @@ export default class Files extends View {
     this.changed(st);
     const go = this.going(st);
     cx.spawn(async (cx) => {
-      for (const p of ancestors(path)) if (go() && !st.entries.has(p)) await this.list(st, p);
+      const missing = ancestors(path).filter((p) => !st.entries.has(p));
+      if (missing.length && go()) await Promise.all(missing.map((p) => this.list(st, p)));
       if (!go()) return;
       // The space's folder is the tree's top.
       const id = `t3-files-tree-${st.id}`;
@@ -547,9 +567,11 @@ export default class Files extends View {
         const fmt = formatJsonPreview(view.text);
         if (fmt) {
           view.prettyText = fmt.pretty;
+          view.prettyLineCount = lineCount(fmt.pretty);
           view.jsonMode = target?.line ? "raw" : (again && old?.jsonMode ? old.jsonMode : fmt.minified ? "pretty" : "raw");
         }
       }
+      if (view.text !== undefined) view.lineCount = lineCount(view.text);
       const needsCode = view.text !== undefined && (
         Boolean(target?.line)
         || (kind === "text" && (!isHtml(rel) || view.htmlMode === "code"))
@@ -617,11 +639,11 @@ export default class Files extends View {
           dims = imageDimensions(bytes);
           imgBytes = size ?? bytes.length;
         }
-      } else if (window()?.platform === "windows") {
+      } else if (windowsWorkspace()) {
         const r = await exec("powershell", ["-NoProfile", "-Command", `Copy-Item -LiteralPath '${psQuote(abs)}' -Destination '${psQuote(dest)}'`]).catch(() => null);
         if (r?.code !== 0) return { problem: "This image can't be read." };
       } else {
-        const r = await exec("cp", [abs, dest]);
+        const r = await exec("cp", [abs, `${await pathForWorkspace(appHome())}/${name}`]);
         if (r.code !== 0) return { problem: "This image can't be read." };
       }
       if (!fresh()) { await fs.unlink(dest).catch(() => null); return null; }
@@ -678,7 +700,7 @@ export default class Files extends View {
       await fs.writeFile(b64Path, b64);
       let r;
       if (window()?.platform === "windows") {
-        r = await exec("powershell", ["-NoProfile", "-Command",
+        r = await exec("powershell.exe", ["-NoProfile", "-Command",
           `& { param($s,$d) [IO.File]::WriteAllBytes($d, [Convert]::FromBase64String([IO.File]::ReadAllText($s))) } '${psQuote(b64Path)}' '${psQuote(dest)}'`
         ]).catch(() => null);
       } else {
@@ -692,12 +714,12 @@ export default class Files extends View {
 
   async localFileSize(abs) {
     try {
-      if (typeof fs.stat === "function") {
+      if (!localWsl() && typeof fs.stat === "function") {
         const s = await fs.stat(abs);
         if (typeof (/** @type {any} */ (s)).size === "number") return /** @type {any} */ (s).size;
       }
     } catch {}
-    if (window()?.platform === "windows") {
+    if (windowsWorkspace()) {
       const r = await exec("powershell", ["-NoProfile", "-Command", `(Get-Item -LiteralPath '${psQuote(abs)}' -ErrorAction Stop).Length`]).catch(() => null);
       const n = Number(r?.stdout?.trim());
       return r?.code === 0 && Number.isFinite(n) ? n : null;
@@ -708,7 +730,7 @@ export default class Files extends View {
   }
 
   async readLargeLocal(abs, fresh) {
-    if (window()?.platform === "windows") {
+    if (windowsWorkspace()) {
       const script = `[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p,$lim) $fi = Get-Item -LiteralPath $p -ErrorAction Stop; $len = $fi.Length; $fs = [IO.File]::OpenRead($p); try { $n = [int][Math]::Min($len, $lim); $buf = New-Object byte[] $n; $read = $fs.Read($buf, 0, $n); $probe = [Math]::Min($read, 8192); $bin = $false; for ($i = 0; $i -lt $probe; $i++) { if ($buf[$i] -eq 0) { $bin = $true; break } }; if ($bin) { [Console]::Out.Write("BIN:$len") } else { [Console]::Out.Write("TXT:$len\n"); [Console]::Out.Write([Text.Encoding]::UTF8.GetString($buf, 0, $read)) } } finally { $fs.Dispose() } } '${psQuote(abs)}' ${HEAD_PREVIEW}`;
       const r = await exec("powershell", ["-NoProfile", "-Command", script]).catch(() => null);
       if (!fresh() || r?.code !== 0) return null;
@@ -789,7 +811,7 @@ export default class Files extends View {
             if (r?.code === 0) { stdout = r.stdout; nul = true; }
           }
           if (stdout === null) {
-            if (window()?.platform === "windows") {
+            if (windowsWorkspace()) {
               const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $n = (Get-Location).Path.TrimEnd('\\').Length + 1; (Get-ChildItem -LiteralPath . -Recurse -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '[\\\\/]\\.git([\\\\/]|$)' } | Select-Object -First 200000 | ForEach-Object { $_.FullName.Substring($n).Replace('\\', '/') })"], { cwd: st.root }).catch(() => null);
               if (r?.code === 0) stdout = r.stdout;
             } else {
@@ -891,8 +913,12 @@ export default class Files extends View {
         icon: "code",
         hint: "",
         run: () => {
-          if (platform === "windows") exec("cmd", ["/c", "code", abs]).catch(() => null);
-          else exec("code", [abs]).catch(() => null);
+          if (windowsWorkspace()) exec("cmd", ["/c", "code", abs]).catch(() => null);
+          else if (localWsl()) {
+            exec("code", [abs]).catch(() => null).then(r => {
+              if (r?.code !== 0) notify({ title: "Couldn't open VS Code", body: r?.stderr?.trim() || "The code command needs to be available in this WSL distribution.", level: "warning" });
+            });
+          } else exec("code", [abs]).catch(() => null);
           return true;
         }
       });
@@ -905,11 +931,11 @@ export default class Files extends View {
   render(cx) {
     const t = theme(), sp = spaces().find((s) => s.active);
     if (!sp) return div().id("t3-files").size_full();
-    this.sync(cx);
-    const st = this.stateFor(sp);
+    const st = this.sync(cx, sp) ?? this.stateFor(sp);
     // Lines changed: the editor made again, just after this draw, as an editor can't be made in one.
     const v = st.view;
-    if (v?.code && v.wrap !== wrapLines()) cx.timer.after(0, (cx) => {
+    const wrapNow = wrapLines();
+    if (v?.code && v.wrap !== wrapNow) cx.timer.after(0, (cx) => {
       if (st.view !== v || !v.code || v.wrap === wrapLines()) return;
       const old = v.code;
       this.editor(v, st.file);
@@ -926,7 +952,13 @@ export default class Files extends View {
     if (this.searchFor !== st.id) { this.searchFor = st.id; if (this.search.value() !== st.query) this.search.set_value(st.query); }
     const bodyHeight = Math.max(240, (this.size?.height ?? 720) - 40);
     return v_flex().id("t3-files").relative().size_full().min_h(0).text_color(t.foreground).text_size(13)
-      .on_size_change((size, cx) => { this.size = { width: size.width / zoom(), height: size.height / zoom() }; cx.notify(); })
+      .on_size_change((size, cx) => {
+        const z = zoom(), w = size.width / z, h = size.height / z;
+        if (!this.size || Math.abs(w - this.size.width) > 0.5 || Math.abs(h - this.size.height) > 0.5) {
+          this.size = { width: w, height: h };
+          cx.notify();
+        }
+      })
       .on_mouse_down("right", (e, cx) => {
         if (!this.menuFor) return;
         this.menu = { path: this.menuFor, x: e.local_position.x / zoom(), y: e.local_position.y / zoom(), at: -1 };
@@ -958,8 +990,9 @@ export default class Files extends View {
     const htmlFile = Boolean(st.file && isHtml(st.file) && v?.text !== undefined);
     const jsonFile = Boolean(st.file && isJson(st.file) && v?.prettyText);
     const parts = st.file?.split("/") ?? [];
-    const shownText = v?.jsonMode === "pretty" && v?.prettyText ? v.prettyText : v?.text;
-    const lines = shownText !== undefined && !v?.image ? lineCount(shownText) : 0;
+    const isPretty = v?.jsonMode === "pretty" && v?.prettyText;
+    const shownText = isPretty ? v.prettyText : v?.text;
+    const lines = shownText !== undefined && !v?.image ? (isPretty ? (v.prettyLineCount ??= lineCount(v.prettyText)) : (v.lineCount ??= lineCount(v.text))) : 0;
     const sizeText = v?.bytes != null && !v?.image ? formatBytes(v.bytes) : "";
     const lineTag = st.jumpLine && !v?.image ? `L${st.jumpLine}` : "";
     const metaParts = [lineTag, lines > 0 ? `${count(lines)}L` : "", sizeText].filter(Boolean);
@@ -1240,11 +1273,18 @@ export default class Files extends View {
     const go = this.going(st);
     cx.spawn(async (cx) => {
       const queue = [""];
-      for (let n = 0; queue.length && n < EXPAND_MAX && go(); n++) {
-        const rel = queue.shift();
-        if (!st.entries.has(rel)) await this.list(st, rel);
-        if (rel) st.expanded.add(rel);
-        for (const e of st.entries.get(rel) ?? []) if (e.dir && !st.ignored.has(join(rel, e.name))) queue.push(join(rel, e.name));
+      let done = 0;
+      while (queue.length && done < EXPAND_MAX && go()) {
+        const batchSize = Math.min(READ_AT_ONCE, queue.length, EXPAND_MAX - done);
+        const batch = queue.splice(0, batchSize);
+        done += batch.length;
+        const toList = batch.filter((rel) => !st.entries.has(rel));
+        if (toList.length) await Promise.all(toList.map((rel) => this.list(st, rel)));
+        if (!go()) return;
+        for (const rel of batch) {
+          if (rel) st.expanded.add(rel);
+          for (const e of st.entries.get(rel) ?? []) if (e.dir && !st.ignored.has(join(rel, e.name))) queue.push(join(rel, e.name));
+        }
       }
       if (!go()) return;
       this.changed(st);
@@ -1299,10 +1339,10 @@ export default class Files extends View {
       if (at < text.length) out.push(div().flex_none().text_color(color).child(text.slice(at)));
       return out;
     };
+    const loc = parseQueryLocation(st.query);
+    const jump = loc.line ? { line: loc.line, col: loc.col } : null;
     const draw = (i) => {
       const r = results[i], cut = r.path.lastIndexOf("/") + 1, dir = r.path.slice(0, Math.max(0, cut - 1));
-      const loc = parseQueryLocation(st.query);
-      const jump = loc.line ? { line: loc.line, col: loc.col } : null;
       return h_flex().id(`found-${i}`).h(TREE_ROW).mx(2).px(6.4).gap(4.8).items_center().rounded(6).text_size(12).overflow_hidden().whitespace_nowrap()
         .when(i === st.at, (el) => el.bg(t.foreground + "1f"))
         .on_hover((on, cx) => { if (on && st.at !== i) { st.at = i; cx.notify(); } })

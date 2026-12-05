@@ -3,11 +3,12 @@
 // draws spaces or opens a tab in one (t3-inbox, t3-agents, t3-pane, t3-picker, t3-spaces, t3-new-menu, t3-tabs, t3-menu).
 import { image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { exec, readTextFile, appHome, settings, shared, setShared, spaces, panes, run, window } from "herdr";
+import { exec, readTextFile, appHome, settings, shared, setShared, spaces, panes, run } from "herdr";
 import { Buffer } from "buffer";
 import { createHash } from "crypto";
 import * as fs from "fs/promises";
 import { KEY } from "./store.js";
+import { localWsl, windowsWorkspace } from "./workspace.js";
 
 // T3's project colors in its order, each as Tailwind's 400 (dark themes) and 600 (light).
 const PALETTE = [
@@ -18,26 +19,53 @@ const PALETTE = [
   ["#f472b6", "#db2777"], ["#fb7185", "#e11d48"],
 ];
 
+const MONO_CACHE = new Map();
+const TINT_DARK = new Map();
+const TINT_LIGHT = new Map();
+const DARK_CACHE = new Map();
+const PLACE_INDEX = new WeakMap();
+const HEX_BG = /^#([0-9a-f]{6})/i;
+const MONO_RE = /[\p{L}\p{N}]/u;
+
 // The name's first letter or digit, capitalized: one glyph, where T3 spells two (a CJK pair only fits
 // squeezed). A name without letters or digits (home's "~") spells nothing.
 function monogram(name) {
-  const first = name.normalize("NFKC").match(/[\p{L}\p{N}]/u)?.[0];
-  return first ? [...first.toUpperCase()][0] : "";
+  let hit = MONO_CACHE.get(name);
+  if (hit !== undefined) return hit;
+  const first = name.normalize("NFKC").match(MONO_RE)?.[0];
+  hit = first ? [...first.toUpperCase()][0] : "";
+  if (MONO_CACHE.size > 1024) MONO_CACHE.clear();
+  MONO_CACHE.set(name, hit);
+  return hit;
 }
 
 // As T3: the name, folded, hashed into the palette, so a name has one color everywhere.
 export function tint(name, dark) {
+  const cache = dark ? TINT_DARK : TINT_LIGHT;
+  let hit = cache.get(name);
+  if (hit !== undefined) return hit;
   const seed = name.normalize("NFKC").trim().toLocaleLowerCase("en-US") || "project";
   let i = 0;
   for (const g of seed) i = (i * 31 + g.codePointAt(0)) % PALETTE.length;
-  return PALETTE[i][dark ? 0 : 1];
+  hit = PALETTE[i][dark ? 0 : 1];
+  if (cache.size > 1024) cache.clear();
+  cache.set(name, hit);
+  return hit;
 }
 
 function isDark(t) {
-  const hex = /^#([0-9a-f]{6})/i.exec(t.background ?? "");
-  if (!hex) return true;
-  const n = parseInt(hex[1], 16);
-  return (n >> 16) * 0.299 + ((n >> 8) & 255) * 0.587 + (n & 255) * 0.114 < 128;
+  const bg = t.background ?? "";
+  let hit = DARK_CACHE.get(bg);
+  if (hit !== undefined) return hit;
+  const hex = HEX_BG.exec(bg);
+  if (!hex) hit = true;
+  else {
+    const n = parseInt(hex[1], 16);
+    hit = (n >> 16) * 0.299 + ((n >> 8) & 255) * 0.587 + (n & 255) * 0.114 < 128;
+  }
+  if (DARK_CACHE.size > 64) DARK_CACHE.clear();
+  DARK_CACHE.set(bg, hit);
+  return hit;
 }
 
 // `ps`: panes(), read once by the caller (each read copies every pane). `follow`: drawn beside a mod that keeps looking
@@ -82,16 +110,11 @@ function linkedIcon(source) {
 async function lookUp(on, dir) {
   const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: dir, on });
   const root = (top.code === 0 && top.stdout.trim()) || dir;
-  const isWin = !on && window()?.platform === "windows";
+  const isWin = windowsWorkspace(on);
   const first = async (paths) => {
     if (isWin) {
-      for (const p of paths) {
-        try {
-          const s = await fs.stat(`${root}/${p}`);
-          if (s.isFile()) return p;
-        } catch {}
-      }
-      return null;
+      const checks = await Promise.all(paths.map((p) => fs.stat(`${root}/${p}`).then((s) => (s.isFile() ? p : null), () => null)));
+      return checks.find(Boolean) ?? null;
     }
     const r = await exec("sh", ["-c", 'for f; do [ -f "$f" ] && { printf %s "$f"; exit; }; done', "sh", ...paths], { cwd: root, on }).catch(() => null);
     return r?.stdout || null;
@@ -127,24 +150,65 @@ async function lookUp(on, dir) {
   return name;
 }
 
+function paneCwdEntry(ps) {
+  if (!Array.isArray(ps) || !ps.length) return null;
+  const len = ps.length;
+  let entry = PLACE_INDEX.get(ps);
+  if (!entry || entry.len !== len || entry.first !== ps[0] || entry.last !== ps[len - 1]) {
+    const map = new Map();
+    for (let i = 0; i < len; i++) {
+      const p = ps[i];
+      if (p.tab == null) continue;
+      let list = map.get(p.tab);
+      if (!list) { list = []; map.set(p.tab, list); }
+      list.push({ idx: i, pane: p });
+    }
+    entry = { len, first: ps[0], last: ps[len - 1], map };
+    PLACE_INDEX.set(ps, entry);
+  }
+  return entry;
+}
+
 // Where a space is now, as t3-spaces has it: its first terminal's live folder, else where it was made.
 export function placeOf(s, ps) {
-  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
-  return ps?.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
+  const stabs = s.tabs;
+  if (stabs && stabs.length && ps && ps.length) {
+    const entry = paneCwdEntry(ps);
+    if (entry) {
+      const idxMap = entry.map;
+      let bestIdx = Infinity, bestCwd = null;
+      for (let i = 0; i < stabs.length; i++) {
+        const list = idxMap.get(stabs[i].id);
+        if (!list) continue;
+        for (let j = 0; j < list.length; j++) {
+          const item = list[j];
+          if (item.idx >= bestIdx) break;
+          const cwd = item.pane.cwd;
+          if (cwd) { bestIdx = item.idx; bestCwd = cwd; break; }
+        }
+      }
+      return bestCwd || s.folder;
+    }
+  }
+  return s.folder;
 }
 
 // A terminal tab where the space is now, as its mark and folder say: Herdr's tab.new alone starts where the space was made.
 export const newTab = (s) => run("tab.new", { space: s.id, folder: placeOf(s, panes()) });
 
-// Shared KEY.spaceIcons: [machine, folder] -> the copy's path or null, so every mod shows what one found.
+// Shared KEY.spaceIcons: machine and folder (plus the distro for native WSL) -> the cache path or null.
 // shortcut: folders with an icon that no space uses any more stay listed; prune them if the list ever grows noticeably.
 const looked = new Map(); // [machine, folder] -> when this copy last looked
 const lastIcon = new Map(); // space -> its icon where it last had an answer
-const iconKey = (s, ps) => JSON.stringify([s.machine ?? null, placeOf(s, ps)]);
+const iconKeyOf = (machine, folder) => {
+  const distro = localWsl(machine);
+  return JSON.stringify(distro ? [null, folder, distro] : [machine ?? null, folder]);
+};
+const iconKey = (s, ps) => iconKeyOf(s.machine, placeOf(s, ps));
 function projectIcon(s, ps, follow) {
   const folder = placeOf(s, ps);
   if (!folder) return null;
-  const key = iconKey(s, ps), icons = shared(KEY.spaceIcons) ?? {}, known = icons[key] ?? null;
+  const key = iconKeyOf(s.machine, folder), icons = shared(KEY.spaceIcons) ?? {}, known = icons[key] ?? null;
   // As T3's cache: a found icon is looked for again after 10 minutes, a missing one after a minute.
   const stale = !looked.has(key) || Date.now() - looked.get(key) > (known ? 600000 : 60000);
   if (stale && !(follow && key in icons)) {

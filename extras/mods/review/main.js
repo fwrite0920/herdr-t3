@@ -446,23 +446,28 @@ export default class ReviewPanel extends View {
 
   draw(cx) {
     const t = theme();
-    if (JSON.stringify(colors(t)) !== this.colorsKey) {
-      this.colorsKey = JSON.stringify(colors(t));
-      if (this.review) {
-        for (const file of this.review.files) delete file.hunks;
-        // A whole file shown has them too: it's read again, still shown.
-        const whole = [...this.full.keys()];
-        this.full.clear();
-        // Just after this draw: asking for one, as each does, isn't allowed while drawing.
-        if (whole.length) cx.timer.after(0, (cx) => { for (const path of whole) { const file = this.fileAt(path); if (file) this.toggleFull(file, cx); } });
-        this.version++;
-        this.load(cx);
+    const colorSig = `${t.background}|${t.foreground}|${t.muted}|${t.dim}|${t.ansi1}|${t.ansi2}|${t.ansi3}|${t.ansi4}|${t.ansi5}|${t.ansi6}`;
+    if (colorSig !== this._colorSig) {
+      this._colorSig = colorSig;
+      const nextKey = JSON.stringify(colors(t));
+      if (nextKey !== this.colorsKey) {
+        this.colorsKey = nextKey;
+        if (this.review) {
+          for (const file of this.review.files) delete file.hunks;
+          // A whole file shown has them too: it's read again, still shown.
+          const whole = [...this.full.keys()];
+          this.full.clear();
+          // Just after this draw: asking for one, as each does, isn't allowed while drawing.
+          if (whole.length) cx.timer.after(0, (cx) => { for (const path of whole) { const file = this.fileAt(path); if (file) this.toggleFull(file, cx); } });
+          this.version++;
+          this.load(cx);
+        }
       }
     }
     // Files in view or just after have no rows (just opened, scrolled to, or changed since): ask for them, one read at a time;
     // or a file cut short nears its end: its next page. Not after a failed read (Retry and the slow timer read again) nor
     // while a mark lands (its own read follows): a read then would fail or be dropped, and ask again at once.
-    if ((this.rowsWanted().length || this.pageWanted()) && !this.loading && !this.error && !this.marking) this.loadRows(cx);
+    if (!this.loading && !this.error && !this.marking && (this.rowsWanted().length || this.pageWanted())) this.loadRows(cx);
     const group = this.group();
     // The column lists the group's files; with none to list (no changes), it's away and its switch greyed.
     this.navShown = this.navOpen && Boolean(this.review) && !this.navEmpty();

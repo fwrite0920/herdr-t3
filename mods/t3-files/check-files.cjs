@@ -39,7 +39,7 @@ const space = (id, folder, active = false, machine = null) => ({ id, folder, mac
 
 // The page, started in a fake `herdr`: the panel on `page` with Review installed too, every folder holding a.js (changed) and
 // b.js. Each folder is in Git but `/n…`. `w` is the world: what ran, what's watched, the editors made, reads held back.
-function makePage({ page = "files", spaces = [space("s1", "/r", true)], zeroWrite = false, platform = "macos" } = {}) {
+function makePage({ page = "files", spaces = [space("s1", "/r", true)], zeroWrite = false, platform = "macos", distro = null, appDir = "/tmp/none" } = {}) {
   const w = { spaces, windowActive: true, ran: [], read: [], watchers: [], made: [], hold: null, held: [], stall: null, stalled: [], files: ["a.js", "b.js"], notified: 0, unlinked: [], wroteFiles: new Map(), texts: {}, probe: null };
   const shared = { "t3.wrap": false, "t3.navWidth": 300 }, wrote = [], store = new Map(), timers = [], everies = [], failed = [];
   const commands = [];
@@ -55,6 +55,7 @@ function makePage({ page = "files", spaces = [space("s1", "/r", true)], zeroWrit
     const line = [cmd, ...args].join(" "), cwd = o.cwd ?? (cmd === "sh" ? args[3] : "") ?? "";
     w.ran.push({ line, cwd, on: o.on ?? null });
     if (w.stall?.(line)) await new Promise((r) => w.stalled.push(r));
+    if (cmd === "wslpath" && args[1] === "-u") return { code: 0, stdout: args[2].replace(/^C:/, "/mnt/c").replace(/\\/g, "/") + "\n" };
     if (line.includes("rev-parse")) return cwd.startsWith("/n") ? { code: 128, stdout: "" } : { code: 0, stdout: `${cwd}\n\n` };
     if (cmd === "pwd") return { code: 0, stdout: `${cwd}\n` };
     if (line.includes(" status ")) return { code: 0, stdout: "1 .M N... 100644 100644 100644 h1 h2 a.js\0" };
@@ -89,7 +90,7 @@ function makePage({ page = "files", spaces = [space("s1", "/r", true)], zeroWrit
     InputState: { new: () => { let v = ""; return { on() {}, value: () => v, set_value(x) { v = x; } }; } },
     EditorState: { new: (o) => { const e = { wrap: o.soft_wrap, text: o.value, released: false, selected: null, focused: false, set_selected_range(r) { this.selected = r; }, focus() { this.focused = true; }, release() { this.released = true; return true; } }; w.made.push(e); return e; } },
     spaces: () => w.spaces, panes: () => [], focused: () => null, agents: () => [], layout: () => layout,
-    theme: () => ({}), settings: () => ({ zoom: 1, font_family: "mono" }), window: () => ({ active: w.windowActive, platform }), home: () => "/Users/test", appHome: () => "/tmp/none",
+    theme: () => ({}), settings: () => ({ zoom: 1, font_family: "mono", wsl: distro }), window: () => ({ active: w.windowActive, platform }), home: () => "/Users/test", appHome: () => appDir,
     shared: (k) => shared[k], setShared: (k, v) => { wrote.push(k); shared[k] = v; },
     run() {}, notify() {}, exec,
     readTextFile: async (p) => {
@@ -124,7 +125,7 @@ function makePage({ page = "files", spaces = [space("s1", "/r", true)], zeroWrit
     localStorage: { getItem: (k) => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) },
     Buffer, Date, Promise, Math, Number, String, Boolean, Map, Set, Object, Array, JSON, RegExp, Error, Uint8Array,
   });
-  const files = ["vendor/ufuzzy.js", "store.js", "list.js", "panel.js", "file-icons-data.js", "file-icons.js", "file-tree.js", "nav-column.js", "file-menu.js", "panel-states.js", "model.js", "main.js"];
+  const files = ["vendor/ufuzzy.js", "store.js", "list.js", "panel.js", "file-icons-data.js", "file-icons.js", "file-tree.js", "nav-column.js", "workspace.js", "file-menu.js", "panel-states.js", "model.js", "main.js"];
   const buttons = "const drawButton = (() => {\n" + load("button.js") + "\nreturn button;\n})();\n";
   vm.runInContext((buttons + files.map(load).join("\n")).replace("export default class", "globalThis.Mod = class"), ctx);
   const send = (c) => { if (wake) { const x = wake; wake = null; x(c); } else commands.push(c); };
@@ -532,6 +533,7 @@ async function resources() {
   await page();
   await resources();
   await previews();
+  await nativeWslPreviews();
   console.log("t3-files checks passed");
 })().catch((e) => { console.error(e); process.exit(1); });
 
@@ -690,4 +692,25 @@ async function previews() {
   const ed = jumpPage.view.current().view.code;
   assert.equal(jumpPage.view.current().jumpLine, 2);
   assert.equal(ed.text.slice(ed.selected.start, ed.selected.end), "line two target", "open:file:line selects target line");
+}
+
+async function nativeWslPreviews() {
+  const { view, cx, w, settle, send } = makePage({
+    spaces: [space("wsl-local", "/home/dev/项目", true)], platform: "windows", distro: "Ubuntu-24.04", appDir: "C:/Users/test/.config/herdr-app",
+  });
+  view.render(cx);
+  await settle();
+  assert.equal(view.current().entries.get("")[0].name, "a.js", "native WSL lists its Linux folder through the guest");
+  assert.ok(view.menuItems(view.current(), "a.js").some(item => item.id === "copy-windows-path"));
+
+  w.texts["/home/dev/项目/big.log"] = new Error("File exceeds 1 MiB");
+  w.probe = () => "2097152 0\n";
+  send("open:big.log");
+  await settle();
+  assert.equal(view.current().view.text, "line1\nline2\n");
+  send("open:预览 image.png");
+  await settle();
+  assert.ok(view.current().view.image, "guest image is copied to the app cache");
+  assert.ok(w.ran.some(r => r.line.startsWith("cp /home/dev/项目/预览 image.png /mnt/c/Users/test/.config/herdr-app/cache/t3-files/")));
+  assert.ok(!w.ran.some(r => r.line.includes("Get-ChildItem") || r.line.includes("[IO.File]::OpenRead")));
 }

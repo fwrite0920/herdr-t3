@@ -6,16 +6,14 @@ import { div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, agents, panes, run, notify, exec, focused, layout } from "herdr";
 import { step } from "./list.js";
+import { localWsl, toWindowsPath } from "./workspace.js";
 
 const findNode = (node, id) => (node?.id === id ? node : (node?.children ?? []).reduce((hit, c) => hit ?? findNode(c, id), null));
 
 export const MENU_W = 220, MENU_ROW = 28;
 
-/**
- * Herdr's machine list gives a machine's name, not what runs on it. A WSL machine is the one the user named so (`hc machine
- * ls` names it "wsl"), and only it can spell a Linux path for Windows; any other remote keeps its own.
- */
-export const wslMachine = (machine) => Boolean(machine) && /wsl/i.test(machine);
+// With native WSL the distro is local. Older connections identify WSL by the machine's name.
+export const wslMachine = (machine) => Boolean(localWsl(machine)) || (Boolean(machine) && /wsl/i.test(machine));
 
 /**
  * The items, in order, for a row on `page` ("files" or "review"): a folder (`dir`) has none that open it; `remote`, on another
@@ -57,11 +55,12 @@ export function agentFor(spaceId) {
 // unlike its name). One that can't map it says so: an SSH Linux host, or a WSL without wslpath.
 function mapped(abs, machine, cx, then) {
   cx.spawn(async (cx) => {
-    const r = await exec("wslpath", ["-w", abs], { on: machine }).catch(() => null);
-    const path = r?.code === 0 ? String(r.stdout ?? "").trim() : "";
-    // `\\wsl.localhost\...` for the distro's own files, `C:\...` for `/mnt/c`.
-    if (/^(?:[A-Za-z]:\\|\\\\)/.test(path)) then(path, cx);
-    else notify({ title: "No Windows path", body: `${machine} can't map this path for Windows`, level: "warning" });
+    const path = await toWindowsPath(abs, machine);
+    if (path) {
+      try { await then(path, cx); }
+      catch (e) { notify({ title: "Couldn't open Windows path", body: String(e), level: "warning" }); }
+    }
+    else notify({ title: "No Windows path", body: `${machine ?? localWsl() ?? "This workspace"} can't map this path for Windows`, level: "warning" });
   });
 }
 
@@ -96,12 +95,12 @@ export function runCommon(id, { abs, rel, agent, platform, machine = null }, cx)
   }
   else if (id === "mention") mention(rel, agent.address, cx);
   else if (id === "reveal") {
-    if (machine) mapped(abs, machine, cx, (path) => exec("explorer", [`/select,${path}`]));
+    if (wslMachine(machine)) mapped(abs, machine, cx, (path) => exec("explorer.exe", [`/select,${path}`]));
     else if (platform === "windows") exec("explorer", [`/select,${abs.replace(/\//g, "\\")}`]);
     else exec("open", ["-R", abs]);
   }
   else if (id === "open") {
-    if (machine) mapped(abs, machine, cx, (path) => exec("rundll32", ["url.dll,FileProtocolHandler", path]));
+    if (wslMachine(machine)) mapped(abs, machine, cx, (path) => exec("rundll32.exe", ["url.dll,FileProtocolHandler", path]));
     else if (platform === "windows") exec("rundll32", ["url.dll,FileProtocolHandler", abs.replace(/\//g, "\\")]);
     else exec(platform === "macos" ? "open" : "xdg-open", [abs]);
   }

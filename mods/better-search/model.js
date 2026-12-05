@@ -46,38 +46,119 @@ export function parse(text) {
   return kind ? { kind, q: text.slice(1).trim() } : { kind: null, q: text.trim() };
 }
 
-// Fuzzy score of `q` in `text`, with the matched positions; null: no match. Your letters in
-// order; word starts and runs rank higher. Herdr's palette ranks the same way.
-export function fuzzy(q, text) {
-  const t = text.toLowerCase();
+const BOUNDARY_RE = /[\s:.\-_/]/;
+const isBoundaryChar = (t, idx) => {
+  const c = t.charCodeAt(idx);
+  if (c <= 127) {
+    return c === 32 || c === 47 || c === 95 || c === 45 || c === 46 || c === 58 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12;
+  }
+  return BOUNDARY_RE.test(t[idx]);
+};
+
+const cleanNeedle = (q) => q.toLowerCase().replace(/\s+/g, "");
+
+// 32-bit character-presence bitmask for lowercase ASCII (a-z -> bits 0..25, 0-9 -> bits 26..31 folded).
+function charMask(str) {
+  let m = 0;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 97 && c <= 122) m |= 1 << (c - 97);
+    else if (c >= 48 && c <= 57) m |= 1 << (26 + ((c - 48) % 6));
+  }
+  return m;
+}
+
+function splitNeedle(needle) {
+  const nLen = needle.length;
+  const out = [];
+  for (let k = 0; k < nLen; k++) {
+    const code = needle.charCodeAt(k);
+    if (code >= 0xd800 && code <= 0xdbff && k + 1 < nLen) {
+      out.push(needle.slice(k, k + 2));
+      k++;
+    } else {
+      out.push(needle[k]);
+    }
+  }
+  return out;
+}
+
+// Allocation-free scalar score (returns NaN when no match).
+function fuzzyScoreChars(nChars, t, origLen) {
+  const nLen = nChars.length;
+  if (!nLen) return -origLen * 0.02;
+  let score = 0, at = 0, run = 0;
+  for (let k = 0; k < nLen; k++) {
+    const ch = nChars[k];
+    const i = t.indexOf(ch, at);
+    if (i < 0) return NaN;
+    const start = i === 0 || isBoundaryChar(t, i - 1);
+    run = i === at && k > 0 ? run + 1 : 0;
+    score += 1 + (start ? 6 : 0) + run * 3 - (i - at < 6 ? i - at : 6) * 0.3;
+    at = i + ch.length;
+  }
+  return score - origLen * 0.02;
+}
+
+function fuzzyCore(needle, t, origLen, wantHits) {
+  const nLen = needle.length;
+  if (!nLen) return wantHits ? { score: -origLen * 0.02, hits: [] } : { score: -origLen * 0.02, hits: null };
   let score = 0;
   let at = 0;
   let run = 0;
-  const hits = [];
-  for (const ch of q.toLowerCase().replace(/\s+/g, "")) {
+  let matched = 0;
+  const hits = wantHits ? [] : null;
+  for (let k = 0; k < nLen; k++) {
+    const code = needle.charCodeAt(k);
+    let ch;
+    if (code >= 0xd800 && code <= 0xdbff && k + 1 < nLen) {
+      ch = needle.slice(k, k + 2);
+      k++;
+    } else {
+      ch = needle[k];
+    }
     const i = t.indexOf(ch, at);
     if (i < 0) return null;
-    const start = i === 0 || /[\s:.\-_/]/.test(t[i - 1]);
-    run = i === at && hits.length ? run + 1 : 0;
+    const start = i === 0 || isBoundaryChar(t, i - 1);
+    run = i === at && matched ? run + 1 : 0;
     score += 1 + (start ? 6 : 0) + run * 3 - Math.min(i - at, 6) * 0.3;
-    hits.push(i);
-    at = i + 1;
+    if (hits) hits.push(i);
+    matched++;
+    at = i + ch.length;
   }
-  return { score: score - text.length * 0.02, hits };
+  return { score: score - origLen * 0.02, hits };
+}
+
+// Fuzzy score of `q` in `text`, with the matched positions; null: no match. Your letters in
+// order; word starts and runs rank higher. Herdr's palette ranks the same way.
+export function fuzzy(q, text) {
+  const needle = cleanNeedle(q);
+  const t = text.toLowerCase();
+  const res = fuzzyCore(needle, t, text.length, true);
+  return res ? { score: res.score, hits: res.hits } : null;
 }
 
 // Ranks items by `q` against their title (highlighted) or, a little lower, their other words.
 function rank(items, q) {
   if (!q) return items;
-  return items
-    .map((r) => {
-      const title = fuzzy(q, r.title);
-      const more = fuzzy(q, `${r.title} ${r.words ?? ""}`);
-      const best = title ?? (more && { score: more.score - 4, hits: [] });
-      return best && { ...r, score: best.score, hits: best.hits };
-    })
-    .filter(Boolean)
-    .sort((a, b) => b.score - a.score);
+  const needle = cleanNeedle(q);
+  const out = [];
+  for (let i = 0; i < items.length; i++) {
+    const r = items[i];
+    const titleStr = r.title;
+    const titleHit = fuzzyCore(needle, titleStr.toLowerCase(), titleStr.length, true);
+    if (titleHit) {
+      out.push({ ...r, score: titleHit.score, hits: titleHit.hits });
+      continue;
+    }
+    const fullStr = `${titleStr} ${r.words ?? ""}`;
+    const moreHit = fuzzyCore(needle, fullStr.toLowerCase(), fullStr.length, false);
+    if (moreHit) {
+      out.push({ ...r, score: moreHit.score - 4, hits: [] });
+    }
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out;
 }
 
 const machineOf = (space) => space.machine ?? null;
@@ -88,28 +169,44 @@ const where = (space) => [space.name, machineOf(space)].filter(Boolean).join(" �
 // Every open tab in one list: the ones that need you first, then in space and tab order. Each
 // says what runs in it (or, when its agent waits, what it asks) and, on the right, its space.
 export function tabRows({ spaces, agents, teamOf = (_mine) => 0, asks = {}, last = null }, q) {
-  const tabs = spaces.flatMap((space) =>
-    space.tabs.map((tab) => {
-      const mine = agents.filter((a) => a.tab === tab.id);
-      const asking = mine.find((a) => a.status === "blocked" && asks[a.address]);
+  const agentsByTab = new Map();
+  for (let i = 0; i < agents.length; i++) {
+    const a = agents[i];
+    let arr = agentsByTab.get(a.tab);
+    if (!arr) { arr = []; agentsByTab.set(a.tab, arr); }
+    arr.push(a);
+  }
+  const tabs = [];
+  for (let sIdx = 0; sIdx < spaces.length; sIdx++) {
+    const space = spaces[sIdx];
+    const spaceWhere = where(space);
+    const spaceMachine = machineOf(space);
+    for (let tIdx = 0; tIdx < space.tabs.length; tIdx++) {
+      const tab = space.tabs[tIdx];
+      const mine = agentsByTab.get(tab.id) ?? [];
+      let asking = null;
+      for (let k = 0; k < mine.length; k++) {
+        if (mine[k].status === "blocked" && asks[mine[k].address]) { asking = mine[k]; break; }
+      }
       const team = teamOf(mine);
-      return {
+      const progStr = mine.length ? programs(mine) : "";
+      tabs.push({
         kind: "tab",
         id: tab.id,
         title: tab.name,
-        words: [space.name, machineOf(space), programs(mine)].filter(Boolean).join(" "),
-        sub: asking ? asks[asking.address] : programs(mine) + (team ? `  +${team}` : ""),
+        words: [space.name, spaceMachine, progStr].filter(Boolean).join(" "),
+        sub: asking ? asks[asking.address] : progStr + (team ? `  +${team}` : ""),
         ask: Boolean(asking),
-        detail: where(space),
+        detail: spaceWhere,
         status: tab.status,
         since: tab.changed_at,
         here: space.active && tab.active,
         last: tab.id === last,
         agent: (asking ?? mine[0])?.address ?? null,
         order: [urgency(tab.status), space.index, tab.index],
-      };
-    }),
-  );
+      });
+    }
+  }
   tabs.sort((a, b) => a.order[0] - b.order[0] || a.order[1] - b.order[1] || a.order[2] - b.order[2]);
   return q ? rank(tabs, q) : tabs;
 }
@@ -196,25 +293,148 @@ export function commandEntries({ commands, layouts = [], themes = [], keys = [],
   add("app.settings", {}, "Settings", "preferences options config");
   for (const s of SETTINGS) add("app.settings", { section: s }, `Settings: ${s}`, "preferences options config");
   if (modSettings) add("mod.open", { name: "better-config" }, "Mod settings", "better config preferences options");
-  return list.map((e) => {
-    const bound = keys.find((k) => k.section === "global" && k.action === bindingOf(e.name, e.args));
-    return { kind: "command", id: `${e.name}:${JSON.stringify(e.args)}`, ...e, key: bound?.keys ?? null };
-  });
+  const globalKeys = new Map();
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k.section === "global" && !globalKeys.has(k.action)) globalKeys.set(k.action, k.keys);
+  }
+  return list.map((e) => ({
+    kind: "command",
+    id: `${e.name}:${JSON.stringify(e.args)}`,
+    ...e,
+    key: globalKeys.get(bindingOf(e.name, e.args)) ?? null,
+  }));
 }
 
 export function commandRows(entries, recent, q) {
-  const order = (r) => (recent.indexOf(r.id) + 1 || 999);
+  const recentRank = new Map();
+  for (let i = 0; i < recent.length; i++) if (!recentRank.has(recent[i])) recentRank.set(recent[i], i + 1);
+  const order = (r) => recentRank.get(r.id) ?? 999;
   if (q) return rank(entries, q).sort((a, b) => b.score - a.score || order(a) - order(b));
   return [...entries].sort((a, b) => order(a) - order(b));
 }
 
+const FILE_INDEX = new WeakMap();
+
+function indexFiles(files) {
+  const n = files.length;
+  let cached = FILE_INDEX.get(files);
+  if (cached && cached.len === n && cached.first === files[0] && cached.last === files[n - 1]) return cached.items;
+  const items = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const path = files[i];
+    const slash = path.lastIndexOf("/");
+    const title = slash >= 0 ? path.slice(slash + 1) : path;
+    const titleLower = title.toLowerCase();
+    const pathLower = path.toLowerCase();
+    const fullLower = `${titleLower} ${pathLower}`;
+    const titleMask = charMask(titleLower);
+    const fullMask = titleMask | charMask(pathLower);
+    items[i] = {
+      path,
+      title,
+      detail: slash > 0 ? path.slice(0, slash) : "",
+      titleLower,
+      fullLower,
+      fullLen: title.length + 1 + path.length,
+      titleMask,
+      fullMask,
+    };
+  }
+  FILE_INDEX.set(files, { len: n, first: files[0], last: files[n - 1], items });
+  return items;
+}
+
+function fileRowsSearch(files, q, most) {
+  const n = files.length;
+  if (!n) return { rows: [], total: 0 };
+  const indexed = indexFiles(files);
+  if (!q) {
+    const lim = Math.min(n, most);
+    const rows = new Array(lim);
+    for (let i = 0; i < lim; i++) {
+      const it = indexed[i];
+      rows[i] = { kind: "file", id: it.path, title: it.title, words: it.path, detail: it.detail, path: it.path };
+    }
+    return { rows, total: n };
+  }
+  const needle = cleanNeedle(q);
+  const nChars = splitNeedle(needle);
+  const qMask = charMask(needle);
+  const useTopK = Number.isFinite(most) && most <= 200;
+  const top = [];
+  let total = 0;
+  let minScore = -Infinity;
+  let minIdx = Infinity;
+  let minPos = -1;
+
+  const findWorst = () => {
+    let ws = top[0].score, wi = top[0].idx, wp = 0;
+    for (let j = 1; j < top.length; j++) {
+      const s = top[j].score, idx = top[j].idx;
+      if (s < ws || (s === ws && idx > wi)) { ws = s; wi = idx; wp = j; }
+    }
+    minScore = ws; minIdx = wi; minPos = wp;
+  };
+
+  for (let i = 0; i < n; i++) {
+    const it = indexed[i];
+    if ((it.fullMask & qMask) !== qMask) continue;
+    let score = NaN, fromTitle = false;
+    if ((it.titleMask & qMask) === qMask) {
+      score = fuzzyScoreChars(nChars, it.titleLower, it.title.length);
+      if (score === score) fromTitle = true;
+    }
+    if (!fromTitle) {
+      score = fuzzyScoreChars(nChars, it.fullLower, it.fullLen);
+      if (score !== score) continue;
+      score -= 4;
+    }
+    total++;
+    if (!useTopK) {
+      top.push({ idx: i, it, score, fromTitle });
+    } else if (top.length < most) {
+      top.push({ idx: i, it, score, fromTitle });
+      if (top.length === most) findWorst();
+    } else if (score > minScore || (score === minScore && i < minIdx)) {
+      top[minPos] = { idx: i, it, score, fromTitle };
+      findWorst();
+    }
+  }
+  top.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+  const lim = Math.min(top.length, most);
+  const rows = new Array(lim);
+  for (let i = 0; i < lim; i++) {
+    const e = top[i], it = e.it;
+    const hits = e.fromTitle ? (fuzzyCore(needle, it.titleLower, it.title.length, true)?.hits ?? []) : [];
+    rows[i] = { kind: "file", id: it.path, title: it.title, words: it.path, detail: it.detail, path: it.path, score: e.score, hits };
+  }
+  return { rows, total };
+}
+
 // Files from `git ls-files`, relative to the space's folder.
 export function fileRows(files, q, most = FILES_SHOWN) {
-  const items = files.map((path) => {
-    const slash = path.lastIndexOf("/");
-    return { kind: "file", id: path, title: path.slice(slash + 1), words: path, detail: slash > 0 ? path.slice(0, slash) : "", path };
-  });
-  return rank(items, q).slice(0, most);
+  return fileRowsSearch(files, q, most).rows;
+}
+
+const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const OUT_PREFIX_RE = /^[\s│┃|⎿└├>❯●○◆*]+/;
+const OUT_CACHE = new Map();
+
+function cleanedOutputLines(raw) {
+  let cached = OUT_CACHE.get(raw);
+  if (cached !== undefined) return cached;
+  const rawLines = raw.replace(ANSI_RE, "").split(/\r?\n/);
+  const total = rawLines.length;
+  const entries = [];
+  for (let i = total - 1; i >= 0; i--) {
+    const line = rawLines[i].replace(OUT_PREFIX_RE, "").trimEnd();
+    if (!line) continue;
+    entries.push({ i, n: i - total, line, lower: line.toLowerCase() });
+  }
+  if (OUT_CACHE.size > 64) OUT_CACHE.clear();
+  OUT_CACHE.set(raw, entries);
+  return entries;
 }
 
 // Lines agents printed that hold `q` (not fuzzy: terminal text is too noisy for it), newest
@@ -222,28 +442,36 @@ export function fileRows(files, q, most = FILES_SHOWN) {
 export function outputRows({ agents = [], output = {} }, q) {
   if (q.length < 2) return [];
   const needle = q.toLowerCase();
+  const needleLen = [...needle].length;
   const out = [];
-  for (const a of agents) {
+  const limit = FILES_SHOWN * 4;
+  for (let aIdx = 0; aIdx < agents.length && out.length < limit; aIdx++) {
+    const a = agents[aIdx];
+    const raw = output[a.address];
+    if (!raw) continue;
     const seen = new Set(); // Redrawn screens leave the same line in history many times.
-    const lines = (output[a.address] ?? "").replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "").split(/\r?\n/);
-    for (let i = lines.length - 1; i >= 0 && out.length < FILES_SHOWN * 4; i--) {
-      const line = lines[i].replace(/^[\s│┃|⎿└├>❯●○◆*]+/, "").trimEnd();
-      const at = line.toLowerCase().indexOf(needle);
-      if (at < 0 || seen.has(line)) continue;
-      seen.add(line);
+    const entries = cleanedOutputLines(raw);
+    const detail = `${a.tab_name || a.address} · ${a.space_name}`;
+    for (let k = 0; k < entries.length && out.length < limit; k++) {
+      const e = entries[k];
+      const at = e.lower.indexOf(needle);
+      if (at < 0 || seen.has(e.line)) continue;
+      seen.add(e.line);
       // Long lines are cut around the match, so it shows.
       const from = Math.max(0, at - 40);
-      const title = (from ? "…" : "") + line.slice(from, from + 140);
+      const title = (from ? "…" : "") + e.line.slice(from, from + 140);
       const shift = from ? from - 1 : 0;
+      const hits = new Array(needleLen);
+      for (let h = 0; h < needleLen; h++) hits[h] = at - shift + h;
       out.push({
         kind: "output",
-        id: `${a.address}:${i}`,
+        id: `${a.address}:${e.i}`,
         title,
-        hits: [...needle].map((_, k) => at - shift + k),
-        detail: `${a.tab_name || a.address} · ${a.space_name}`,
+        hits,
+        detail,
         agent: a.address,
         status: a.status,
-        n: i - lines.length,
+        n: e.n,
       });
     }
   }
@@ -281,12 +509,13 @@ export function search(data, text) {
   if (kind === "issues") return issueRows(data.issues);
   if (!q) return [...tabRows(data, ""), newTab, ...spaceRows({ spaces: [], machines: data.machines }, "")];
   const some = (kind, all) => section(kind, all.slice(0, EACH), all.length);
+  const fileMatch = data.files ? fileRowsSearch(data.files, q, EACH) : null;
   return [
     ...section("tabs", tabRows(data, q)),
     ...some("agents", agentRows(data, q)),
     ...some("spaces", spaceRows(data, q).filter((r) => r.kind === "space")),
     ...some("commands", commandRows(data.commands, data.recent ?? [], q)),
-    ...(data.files ? some("files", fileRows(data.files, q, Infinity)) : section("files", [], 0, "reading…")),
+    ...(fileMatch ? section("files", fileMatch.rows, fileMatch.total) : section("files", [], 0, "reading…")),
   ];
 }
 

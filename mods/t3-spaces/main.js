@@ -65,36 +65,41 @@ export default class Spaces extends View {
     cx.timer.every(250, (cx) => this.checkNew(cx));
   }
 
-  machinesNow() {
-    return JSON.stringify(machines().map((m) => [m.name, m.layout]));
+  machinesNow(ms = machines()) {
+    return JSON.stringify(ms.map((m) => [m.name, m.layout]));
   }
 
   checkNew(cx) {
     const now = Date.now();
-    const sp = spaces();
+    const sp = spaces(), ms = machines();
     // A machine came or went: its heading needn't wait for the next poll.
-    const seen = this.machinesNow();
+    const seen = this.machinesNow(ms);
     if (seen !== this.machinesSeen) {
       this.machinesSeen = seen;
       this.refreshMachines(cx);
     }
-    this.repos.update({ spaces: sp, panes: panes(), machines: machines(), active: window().active, visible: listInView(), folded: this.folded }, now);
-    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+    this.repos.update({ spaces: sp, panes: panes(), machines: ms, active: window().active, visible: listInView(), folded: this.folded }, now);
+    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now, ms)) cx.notify();
   }
 
   refreshMachines(cx) {
     cx.spawn(async cx => {
+      let changed = false;
       try {
         const r = await hc(["machine", "ls", "--json"]);
         if (r.code === 0) {
-          this.machines = JSON.parse(r.stdout).machines ?? [];
+          if (r.stdout !== this.lastMachinesRaw) {
+            this.lastMachinesRaw = r.stdout;
+            this.machines = JSON.parse(r.stdout).machines ?? [];
+            changed = true;
+          }
           // Connected some other way (Add machine, hc machine add): no repair is left to hide its spaces behind.
           const fixed = this.machines.filter((m) => m.state === "connected" && this.reconnecting[m.name] && !this.reconnecting[m.name].busy);
           for (const m of fixed) delete this.reconnecting[m.name];
-          if (fixed.length) localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting));
+          if (fixed.length) { localStorage.setItem("machines.reconnecting", JSON.stringify(this.reconnecting)); changed = true; }
         }
       } catch {}
-      cx.notify();
+      if (changed) cx.notify();
     });
   }
 
@@ -145,21 +150,30 @@ export default class Spaces extends View {
     });
   }
 
-  orderingDue(now) {
+  orderingDue(now, ms = machines()) {
     return this.ordering && now - this.ordering.at >= 1000
-      && this.ordering.machines.every(name => machines().some(m => m.name === name && m.layout === "ready"));
+      && this.ordering.machines.every(name => ms.some(m => m.name === name && m.layout === "ready"));
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered() {
-    const sp = spaces(), ps = panes();
+  ordered(sp = spaces(), ps = panes(), ms = machines()) {
     const ready = (w) => this.shown.has(w.id) || this.repos.forSpace(w, ps).answered || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     // Home stays in the model's order below, so the moves count it, but it's no one's checkout and has no row.
     const homeId = shared(KEY.home);
     const list = sp.map((w, i) => ({ w, i, g: w.id === homeId ? null : this.repos.forSpace(w, ps).git }));
-    const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
-    const worktrees = (repo) => list.filter((k) => k.g?.linked && k.g.repo === repo);
+    const mains = new Set();
+    const linkedByRepo = new Map();
+    for (const r of list) {
+      if (!r.g) continue;
+      if (!r.g.linked) mains.add(r.g.repo);
+      else {
+        let arr = linkedByRepo.get(r.g.repo);
+        if (!arr) { arr = []; linkedByRepo.set(r.g.repo, arr); }
+        arr.push(r);
+      }
+    }
+    const worktrees = (repo) => linkedByRepo.get(repo) ?? [];
     // A checkout just opened from its dim row arrives last: it takes that row's place, so the group doesn't jump to the list's end.
     for (const [repo, at] of this.opening) {
       const main = list.findIndex((r) => r.g && !r.g.linked && r.g.repo === repo);
@@ -204,10 +218,10 @@ export default class Spaces extends View {
     const real = out.filter((r) => !r.head).sort((a, b) => machine(a) < machine(b) ? -1 : machine(a) > machine(b) ? 1 : 0);
     const order = sp.map(w => w.id);
     const target = real.map(r => r.w.id);
-    const key = JSON.stringify([order, target, machines()]);
+    const key = JSON.stringify([order, target, ms]);
     if (order.every((id, i) => id === target[i])) {
       this.ordering = null;
-    } else if (this.ordering?.key !== key || this.orderingDue(Date.now())) {
+    } else if (this.ordering?.key !== key || this.orderingDue(Date.now(), ms)) {
       const moved = new Set();
       this.ordering = { key, at: Date.now(), machines: [] };
       for (let i = 0; i < real.length; i++) {
@@ -231,16 +245,29 @@ export default class Spaces extends View {
 
   // The list's rows, each { key, h, el, ghost, m (its machine), r (a space's or repo's row) }; ghost() draws one
   // without the ids, handlers and labels the list uses.
-  grouped(t) {
-    const rows = this.ordered(), ps = panes(), lifting = Boolean(this.drag?.moved);
-    const draw = (r, ghost) => r.head ? this.repoHead(r, t, ps, ghost) : this.row(r, t, ps, ghost);
+  grouped(t, sp = spaces(), ps = panes(), ms = machines()) {
+    const rows = this.ordered(sp, ps, ms), lifting = Boolean(this.drag?.moved);
+    const list = agents(), all = terminals(), under = subAgents(list, all);
+    const termByAddr = new Map();
+    for (let i = 0; i < all.length; i++) termByAddr.set(all[i].address, all[i]);
+    const PRIO = { blocked: 3, working: 2, done: 1 };
+    const spaceStatusById = new Map();
+    for (let i = 0; i < list.length; i++) {
+      const a = list[i];
+      const own = ownStatus(a.status, a.address, all), kids = under(a.address);
+      let s = treeStatus(own, kids);
+      if (s === "done" && notNews(termByAddr.get(a.address), own, kids)) s = "idle";
+      const p = PRIO[s] ?? 0;
+      if (p > (PRIO[spaceStatusById.get(a.space)] ?? 0)) spaceStatusById.set(a.space, s);
+    }
+    const draw = (r, ghost) => r.head ? this.repoHead(r, t, ps, ghost) : this.row(r, t, ps, ghost, spaceStatusById.get(r.w.id) ?? null);
     const entry = (r) => ({ key: r.head ? r.w.id : `space-${r.w.id}`, h: PITCH, m: r.w.machine ?? null, r, el: draw(r), ghost: () => draw(r, true) });
     const plain = (key, m, draw) => ({ key, h: PITCH, m, el: draw(false), ghost: () => draw(true) });
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.filter(m => !m.temporary).map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
-      const layout = machines().find(k => k.name === m)?.layout;
+      const layout = ms.find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
-        || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+        || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => plain(`machine-loading-${m ?? "local"}`, m, ghost => div().when(!ghost, el => el.id(`machine-loading-${m ?? "local"}`))
       .h(ROW).flex_none().px(10).flex().items_center().text_color(t.dim).child("Loading…"));
@@ -377,23 +404,12 @@ export default class Spaces extends View {
       .when(Boolean(w.folder), el => el.on_mouse_down("right", (_e, cx) => openMenu(this, "checkout", { folder: w.folder, machine: w.machine ?? null }, cx))), 8);
   }
 
-  row({ w, g, tree, kids = 0, hiding = kids }, t, ps, ghost) {
+  row({ w, g, tree, kids = 0, hiding = kids }, t, ps, ghost, spaceStatus = null) {
     const on = w.active;
     // A checkout with worktrees folds them as an agent folds its sub-agents: an arrow at the
     // end, and folded, the count; dim, brightening when hovered.
     const foldId = `space-fold-${w.id}`;
     const rowId = `space-${w.id}`;
-    const list = agents(), all = terminals(), under = subAgents(list, all);
-    const spaceStatuses = list
-      .filter((a) => a.space === w.id)
-      .map((a) => {
-        const own = ownStatus(a.status, a.address, all), kids = under(a.address), s = treeStatus(own, kids);
-        return s === "done" && notNews(all.find((k) => k.address === a.address), own, kids) ? "idle" : s;
-      });
-    const spaceStatus = spaceStatuses.includes("blocked") ? "blocked"
-      : spaceStatuses.includes("working") ? "working"
-      : spaceStatuses.includes("done") ? "done"
-      : null;
     const statusDot = spaceStatus === "working"
       ? svg("mods/t3-spaces/icons/working.svg").size(11).flex_none().text_color(t.working).spin(1100)
       : spaceStatus === "blocked"
@@ -543,13 +559,23 @@ export default class Spaces extends View {
 
   render(cx) {
     const t = theme();
-    const sp = spaces();
+    const sp = spaces(), ps = panes(), ms = machines();
     // While a row's lifted, nothing under the pointer lights or labels itself.
     if (this.drag?.moved) this.hot = this.overMachine = null;
     // The shipped mods (the Terminals picker) still color spaces from "space.colors": the same color, from the name.
-    const colors = Object.fromEntries(sp.filter(p => p.name !== "~").map(p => [p.id, tint(p.name, false)]));
-    if (JSON.stringify(colors) !== JSON.stringify(shared("space.colors") ?? {})) setShared("space.colors", colors);
-    const rows = this.rows = this.grouped(t);
+    const prevColors = shared("space.colors") ?? {};
+    const colors = {};
+    let colorCount = 0, colorsChanged = false;
+    for (let i = 0; i < sp.length; i++) {
+      const p = sp[i];
+      if (p.name === "~") continue;
+      const c = tint(p.name, false);
+      colors[p.id] = c;
+      colorCount++;
+      if (prevColors[p.id] !== c) colorsChanged = true;
+    }
+    if (colorsChanged || Object.keys(prevColors).length !== colorCount) setShared("space.colors", colors);
+    const rows = this.rows = this.grouped(t, sp, ps, ms);
     // New space here goes as the space it made arrives, with no leave to say so: it would come back lit.
     if (this.hot?.startsWith("machine-new-") && !rows.some((e) => e.key === this.hot)) this.hot = null;
     // A row that left the list (closed, folded away) can't be dropped.
@@ -573,7 +599,7 @@ export default class Spaces extends View {
     planMotion(this, shown, cx, { freeze: d?.moved && !d.drawn, from: this.landed });
     if (d?.moved) d.drawn = true;
     this.landed = null;
-    const asks = props()?.newMenu && machines().length > 1;
+    const asks = props()?.newMenu && ms.length > 1;
     const tool = (id, label, icon, fn, more) => tip(this, t, id, label, stop(this, t, id, button(t, id, { icon: `mods/t3-spaces/icons/${icon}.svg`, label, size: "sm", hot: this.hot === id })
       .on_hover(glow(this, id)).on_mouse_down("left", () => pressed(this)).on_click(fn), radiusOf("sm")), more);
     return focusRoot(this, v_flex().size_full().min_h(0).bg(t.chrome).text_size(14)

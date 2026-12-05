@@ -17,6 +17,7 @@ function norm(p) {
 }
 
 const h = norm(process.argv[2] || os.homedir());
+const nativeWslDistro = unquote(process.argv[3] || "");
 const cacheFile = norm(os.tmpdir()) + "/herdr-t3-sessions-cache-v3.json";
 let cache = {};
 let cacheDirty = false;
@@ -232,7 +233,7 @@ function scanAgy(h) {
   return out;
 }
 
-function scanCodexDirs(base, prefix = "", wslDistro = "") {
+function scanCodexDirs(base, wslDistro = "") {
   const out = [];
   if (!fs.existsSync(base)) return out;
   try {
@@ -244,7 +245,7 @@ function scanCodexDirs(base, prefix = "", wslDistro = "") {
         if (stat.isDirectory()) walk(full, depth + 1);
         else if (item.endsWith(".jsonl") && stat.size > 200) {
           try {
-            out.push(cached(full, stat.mtimeMs, () => {
+            const session = cached(full, stat.mtimeMs, () => {
               const head = readHead(full, stat.size, 131072);
               let title = "", cwd = "";
               for (const line of head.split(NL)) {
@@ -261,8 +262,9 @@ function scanCodexDirs(base, prefix = "", wslDistro = "") {
               }
               const um = item.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
               const id = um ? um[1] : item.replace(/\.jsonl$/, "").split("-").pop();
-              return { agent: "codex", id: prefix ? prefix + "/" + id : id, file: item, cwd: norm(cwd), mtime: stat.mtimeMs, title: (title.slice(0, 200) || "Codex Session"), ...(wslDistro ? { wslDistro } : {}) };
-            }));
+              return { agent: "codex", id, file: item, cwd: norm(cwd), mtime: stat.mtimeMs, title: (title.slice(0, 200) || "Codex Session") };
+            });
+            out.push(wslDistro ? { ...session, id: "wsl/" + session.id.replace(/^wsl\//, ""), wslDistro } : session);
           } catch {}
         }
       }
@@ -282,13 +284,13 @@ if (process.platform === "win32") {
       const homeBase = "//wsl.localhost/" + distro + "/home";
       try {
         for (const user of fs.readdirSync(homeBase)) {
-          wslCodex.push(...scanCodexDirs(homeBase + "/" + user + "/.codex/sessions", "wsl", distro));
+          wslCodex.push(...scanCodexDirs(homeBase + "/" + user + "/.codex/sessions", distro));
         }
       } catch {}
     }
   } catch {}
 }
-const localCodex = scanCodexDirs(h + "/.codex/sessions");
+const localCodex = scanCodexDirs(h + "/.codex/sessions", nativeWslDistro);
 
 const remoteList = [];
 try {

@@ -9,6 +9,7 @@ import { KEY } from "./store.js";
 import { panelState, showPage, hidePanel, toggleWide } from "./panel.js";
 import { button as drawButton, radiusOf } from "./button.js";
 import { t3Settings } from "./layout-settings.js";
+import { localWsl } from "./workspace.js";
 
 // The space panel's pages (docs/adr/0011), as its stack has them: a page the layout lacks has no tab.
 // Review wears pulls.review's own mark, as the Review bar does: a review, not a git command. In its colors, so an image.
@@ -63,15 +64,21 @@ export default class WorkspaceChrome extends View {
     cx.spawn(async (cx) => {
       try {
         const plat = window()?.platform;
+        const wsl = localWsl();
+        const windows = plat === "windows" && !wsl;
         let out = "";
-        if (plat === "windows") {
+        if (wsl) {
+          const res = await exec("ss", ["-H", "-ltnp"]).catch(() => null);
+          if (res?.code !== 0) return;
+          out = res.stdout;
+        } else if (windows) {
           const res = await exec("netstat", ["-ano", "-p", "tcp"]).catch(() => null);
           out = res?.stdout ?? "";
         } else {
           const res = await exec("lsof", ["-iTCP", "-sTCP:LISTEN", "-n", "-P"]).catch(() => null);
           out = res?.stdout ?? "";
         }
-        if (!out) return;
+        if (!wsl && !out) return;
         const DEV_COMMON = new Set([
           3000, 3001, 3002, 3003, 3004, 3005, 4000, 4173, 4200, 4321, 5000, 5001,
           5173, 5174, 5175, 5176, 8000, 8001, 8080, 8081, 8088, 8888, 9000, 9001
@@ -79,30 +86,41 @@ export default class WorkspaceChrome extends View {
         const found = new Map();
         for (const line of out.split("\n")) {
           if (!line.includes("LISTEN")) continue;
-          const m = line.match(/(?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|:::?):(\d+)\s/);
+          const m = wsl
+            ? line.match(/^\s*LISTEN\s+\S+\s+\S+\s+(?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|:::?|\*):(\d+)\s/)
+            : line.match(/(?:127\.0\.0\.1|0\.0\.0\.0|\[::1?\]|:::?):(\d+)\s/);
           if (m) {
             const p = parseInt(m[1], 10);
             if (DEV_COMMON.has(p) || (p >= 3000 && p <= 3010) || (p >= 5170 && p <= 5180) || (p >= 8080 && p <= 8090)) {
-              if (plat === "windows") {
+              if (windows) {
                 const pid = line.trim().split(/\s+/).pop();
                 if (!found.has(p)) found.set(p, { pid, name: "" });
               } else {
-                const name = line.trim().split(/\s+/)[0] || "";
+                const name = wsl ? line.match(/users:\(\("([^"]+)"/)?.[1] ?? "" : line.trim().split(/\s+/)[0] || "";
                 if (!found.has(p)) found.set(p, { pid: "", name });
               }
             }
           }
         }
-        if (plat === "windows" && found.size) {
-          const tl = await exec("tasklist", ["/FO", "CSV", "/NH"]).catch(() => null);
-          if (tl?.stdout) {
-            const pidMap = new Map();
-            for (const row of tl.stdout.split(/\r?\n/)) {
-              const cols = row.match(/^"([^"]+)","(\d+)"/);
-              if (cols) pidMap.set(cols[2], cols[1].replace(/\.exe$/i, ""));
-            }
+        if (windows && found.size) {
+          const portPidSig = Array.from(found.entries()).sort((a, b) => a[0] - b[0]).map(([p, info]) => `${p}:${info.pid}`).join(",");
+          if (this._portPidSig === portPidSig && this._pidNameCache) {
             for (const info of found.values()) {
-              if (info.pid && pidMap.has(info.pid)) info.name = pidMap.get(info.pid);
+              if (info.pid && this._pidNameCache.has(info.pid)) info.name = this._pidNameCache.get(info.pid);
+            }
+          } else {
+            const tl = await exec("tasklist", ["/FO", "CSV", "/NH"]).catch(() => null);
+            if (tl?.stdout) {
+              const pidMap = new Map();
+              for (const row of tl.stdout.split(/\r?\n/)) {
+                const cols = row.match(/^"([^"]+)","(\d+)"/);
+                if (cols) pidMap.set(cols[2], cols[1].replace(/\.exe$/i, ""));
+              }
+              this._portPidSig = portPidSig;
+              this._pidNameCache = pidMap;
+              for (const info of found.values()) {
+                if (info.pid && pidMap.has(info.pid)) info.name = pidMap.get(info.pid);
+              }
             }
           }
         }
@@ -192,7 +210,7 @@ export default class WorkspaceChrome extends View {
     // What the name has past the left inset: less the 8 at the right, two 28px buttons, this button's 6 each side, the 20px logo and 8 gap.
     const named = !this.brandW || this.brandW - left - 8 - 56 - 12 - 20 - 8 >= (this.nameW || 0);
     return focusRoot(this, h_flex().id("brand").size_full().bg(t.chrome).pl(left).pr(8).items_center()
-      .on_size_change((size, cx) => { this.brandW = size.width / zoom; cx.notify(); })
+      .on_size_change((size, cx) => { const w = size.width / zoom; if (Math.abs(w - (this.brandW ?? 0)) > 0.5) { this.brandW = w; cx.notify(); } })
       .child(stop(this, t, "home", h_flex().id("home").h(28).min_w(0).px(6).gap(8).items_center().rounded(8)
         .text_size(14).font_medium().text_color(on ? t.foreground : t.muted).on_hover(glow(this, "home"))
         .role("button").accessibility_label("Home")
@@ -200,7 +218,7 @@ export default class WorkspaceChrome extends View {
         .on_click(() => run("t3-tabs.home"))
         .child(image("frame/welcome/herdr.png").size(20).flex_none().rounded(5).opacity(on ? 1 : 0.7))
         .when(named, el => el.child(div().id("home-name").flex_none().child("Herdr")
-          .on_size_change((size, cx) => { this.nameW = size.width / zoom; cx.notify(); }))), 8))
+          .on_size_change((size, cx) => { const w = size.width / zoom; if (Math.abs(w - (this.nameW ?? 0)) > 0.5) { this.nameW = w; cx.notify(); } }))), 8))
       .child(div().flex_1())
       // T3's 28px title bar buttons, side by side instead of its 12 apart, so each stands over a button of the list's top row below.
       // The mode a click shows: a tray for the Inbox, rows with their marks for the lists.
@@ -304,7 +322,8 @@ export default class WorkspaceChrome extends View {
                 .role("button").accessibility_label(`Open ${url}`)
                 .on_click((_e, cx) => {
                   const plat = window()?.platform;
-                  if (plat === "windows") exec("rundll32", ["url.dll,FileProtocolHandler", url]).catch(() => null);
+                  if (localWsl()) cx.open_url(url);
+                  else if (plat === "windows") exec("rundll32", ["url.dll,FileProtocolHandler", url]).catch(() => null);
                   else exec(plat === "macos" ? "open" : "xdg-open", [url]).catch(() => null);
                   cx.notify();
                 })

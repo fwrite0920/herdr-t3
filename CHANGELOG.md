@@ -2,6 +2,10 @@
 
 English · [中文](CHANGELOG.zh-CN.md)
 
+## 2026-12-05
+
+- **Native WSL on Windows**: Files browsing, previews, terminal links, project icons, Sessions, and Antigravity titles follow the distro selected for **This computer**. Files can copy Windows paths and open or reveal files on the Windows desktop. Live Ports lists the distro's listeners and opens them in the host browser. Changes keeps distinct Linux worktree paths separate by case.
+
 ## 2026-11-30
 
 - **Files** on a WSL machine (a machine whose name says `wsl`): a file or folder's menu and a binary file's card now have **Copy Windows path**, and **Reveal in File Explorer** / **Open in default app** work there too. Each asks that machine's own `wslpath -w`, which knows its distro, so `\\wsl.localhost\<distro>\home\...` opens in Windows; another remote machine says it can't map the path instead of pasting a wrong one. The toolbar's Open in default app appears for WSL files as well.

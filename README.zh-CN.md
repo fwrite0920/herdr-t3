@@ -85,6 +85,8 @@ cd herdr-t3
 
 只想要 Inbox？它也单独发布了一份：[herdr-t3-inbox](https://github.com/JinJieBeWater/herdr-t3-inbox)。
 
+在 Windows 上，从 Herdr 的 **Settings → Machines → This computer** 选择 WSL 发行版并重启，即可把它作为本机工作区。Files、终端路径直达、Git 和项目图标会跟随这个发行版。Files 可复制 Windows 路径，并用 Windows 应用打开或在资源管理器定位。见 [WSL 设置和工具](docs/user/guide.zh-CN.md#日常用法)。
+
 ## 快速上手
 
 1. `cmd-shift-b`（或侧栏右上角的按钮）在 Inbox 和 Lists 之间切换。
@@ -128,7 +130,7 @@ git clone --depth 1 https://github.com/JinJieBeWater/herdr-t3 && herdr-t3/script
 - `t3-tabs`：关闭终端前运行 `hc get`，看里面有没有程序在跑。用 `cmd-shift-s` Settle 或取回 agent 时运行 `hc label`；Herdr 显示了你没选的标签、清掉了未读的 done（`herdr.seen`）或 Woke 标记（`snoozed`）时，也用它还回去；这一轮失败或查看时有新工作结束 Snooze 时，运行 `hc label <agent> snoozed=`。
 - `t3-agents`：置顶一个 Snooze 中的 agent、结束它的 Snooze 时，运行 `hc label <agent> snoozed=`。
 - `t3-chrome`：macOS 上缩放变化时，改写已安装的 `layouts/herdr-t3.json` 里的窗口按钮位置，让按钮留在品牌栏的中线上。
-- `t3-files`：只读，在 space 所在的机器上执行：`git rev-parse`、`git status`、`git check-ignore` 和 `git ls-files`（带 `--no-optional-locks`，不会往 `.git` 里写东西），用 `sh` 列文件夹，在其他机器上也用它查文件大小、搜路径；不在 Git 里时用 `find`；其他机器上的图片用 `base64` 传回。显示的图片复制到 `cache/t3-files/`，mod 停止时删掉。右键菜单：Reveal in Finder（Windows 上为 Reveal in File Explorer）和 Open in default app（macOS 执行 `open`，Linux 执行 `xdg-open`，Windows 调起系统默认程序）；Mention in agent 会自动聚焦目标 Agent/终端并粘贴 `@<path> `，随后恢复原有文本剪贴板。在 WSL 机器上（机器名带 `wsl`），Copy Windows path 以及该行的 Reveal／Open 会向机器自己的 `wslpath -w` 查询，得到 `\\wsl.localhost\<发行版>\home\...` 后可直接在 Windows 打开。
+- `t3-files` 在 space 所在机器上通过 Git、本机文件接口或 shell 命令读取目录和文件，只把显示的图片缓存到 `cache/t3-files/`。右键可把路径递交给当前 agent，或让桌面环境打开本机文件。原生 WSL 或机器名带 `wsl` 的旧连接中，Copy Windows path 和 Reveal／Open 通过发行版的 `wslpath -w` 转成 Windows 桌面能用的路径。
 - `t3-spaces`、`t3-agents`、`t3-inbox`、`t3-new-menu`、`t3-picker`：为每个 space 的图标，在 space 所在的位置（它的机器上）运行 `git rev-parse --show-toplevel`、`sh` 文件检测和 `base64`；找到的图标复制到 `cache/t3-icons/`。
 - `t3-sessions`：只读。每 1.5 秒通过 Node.js 解析当前焦点 Agent 会话的遥测数据（Antigravity、Codex、Omp、Pi 或系统终端）；跨机器时通过 `hc exec` 读取远端或 WSL 状态；每 4 秒扫描多 Agent 历史会话列表；为终端计时器保持独立运行时间。不写磁盘数据，不发外部网络请求。
 - `t3-changes`：以只读为主。可见时运行只读 `git` 查询（`status -b`、`diff`、`diff --cached`、`rev-list @{u}..HEAD`、`log`、`diff-tree`、`show`、`for-each-ref`、`stash list`、`stash show`、`worktree list`，均带 `--no-optional-locks`）；仅在点击 Fetch 时运行只读 `git fetch --prune`，不修改工作区或切换分支。点击 `@` 会聚焦当前 Agent/终端粘贴文件/提交/冲突/Stash 上下文并恢复原文本剪贴板。

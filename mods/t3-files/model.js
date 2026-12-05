@@ -134,11 +134,53 @@ export function markIgnored(ignored, rel, entries, found) {
  * A folder's entries as file-tree.js's treeRows takes them: a deleted file where it was (after the files there), and
  * everything under an ignored folder ignored too.
  */
-export const folderEntries = ({ entries, ignored, marks }) => (rel) => {
-  const list = entries.get(rel) ?? [], names = new Set(list.map((e) => e.name));
-  const gone = [...marks].filter(([p, l]) => l === "D" && parentOf(p) === rel && !names.has(nameOf(p))).map(([p]) => ({ name: nameOf(p), dir: false, gone: true }));
-  const dim = Boolean(rel) && [...ancestors(rel), rel].some((p) => ignored.has(p));
-  return [...list, ...gone].map((e) => ({ name: e.name, dir: e.dir, gone: Boolean(e.gone), ignored: dim || ignored.has(join(rel, e.name)) }));
+export const folderEntries = ({ entries, ignored, marks }) => {
+  /** @type {Map<string, string[]> | null} */
+  let deletedByDir = null;
+  if (marks && marks.size > 0) {
+    for (const [p, l] of marks) {
+      if (l !== "D") continue;
+      const dir = parentOf(p);
+      if (!deletedByDir) deletedByDir = new Map();
+      let arr = deletedByDir.get(dir);
+      if (!arr) { arr = []; deletedByDir.set(dir, arr); }
+      arr.push(nameOf(p));
+    }
+  }
+  const hasIgnored = ignored && ignored.size > 0;
+  return (rel) => {
+    const list = entries.get(rel) ?? [];
+    let dim = false;
+    if (hasIgnored && rel) {
+      if (ignored.has(rel)) dim = true;
+      else {
+        for (let at = rel.indexOf("/"); at > 0; at = rel.indexOf("/", at + 1)) {
+          if (ignored.has(rel.slice(0, at))) { dim = true; break; }
+        }
+      }
+    }
+    const delNames = deletedByDir ? deletedByDir.get(rel) : null;
+    let outLen = list.length;
+    const out = new Array(outLen);
+    let names = null;
+    if (delNames && list.length) {
+      names = new Set();
+      for (let i = 0; i < list.length; i++) names.add(list[i].name);
+    }
+    const prefix = rel ? `${rel}/` : "";
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
+      out[i] = { name: e.name, dir: e.dir, gone: Boolean(e.gone), ignored: dim || (hasIgnored && ignored.has(prefix + e.name)) };
+    }
+    if (delNames) {
+      for (let i = 0; i < delNames.length; i++) {
+        const name = delNames[i];
+        if (names && names.has(name)) continue;
+        out.push({ name, dir: false, gone: true, ignored: dim || (hasIgnored && ignored.has(prefix + name)) });
+      }
+    }
+    return out;
+  };
 };
 
 // A search's terms: every one must be in the path, case aside.
@@ -154,12 +196,31 @@ export const narrows = (query, last) => Boolean(last) && query.startsWith(last);
 export const CHUNK = 5000;
 export async function filterPaths(lower, words, from, pause, alive = () => true) {
   const out = [], n = from ? from.length : lower.length;
+  const wLen = words.length;
+  if (wLen === 0) {
+    for (let k = 0; k < n; k++) out.push(from ? from[k] : k);
+    return out;
+  }
+  const w0 = words[0];
   for (let start = 0; start < n; start += CHUNK) {
-    for (let k = start; k < Math.min(n, start + CHUNK); k++) {
-      const i = from ? from[k] : k, p = lower[i];
-      if (words.every((w) => p.includes(w))) out.push(i);
+    const end = start + CHUNK < n ? start + CHUNK : n;
+    if (wLen === 1) {
+      for (let k = start; k < end; k++) {
+        const i = from ? from[k] : k;
+        if (lower[i].indexOf(w0) >= 0) out.push(i);
+      }
+    } else {
+      for (let k = start; k < end; k++) {
+        const i = from ? from[k] : k, p = lower[i];
+        if (p.indexOf(w0) < 0) continue;
+        let ok = true;
+        for (let j = 1; j < wLen; j++) {
+          if (p.indexOf(words[j]) < 0) { ok = false; break; }
+        }
+        if (ok) out.push(i);
+      }
     }
-    if (start + CHUNK < n) { await pause(); if (!alive()) return null; }
+    if (end < n) { await pause(); if (!alive()) return null; }
   }
   return out;
 }
@@ -412,15 +473,25 @@ export function parseQueryLocation(raw) {
 // Convert a 1-based line (and optional 1-based column + match length) into UTF-16 selection offsets for EditorState.
 export function lineRange(text, line, col = null, length = 0) {
   const src = String(text ?? "");
+  const srcLen = src.length;
   const want = Math.max(1, Number(line) || 1);
-  const starts = [0];
-  for (let i = 0; i < src.length; i++) if (src.charCodeAt(i) === 10) starts.push(i + 1);
-  const clamped = Math.min(want, starts.length);
-  const lineStart = starts[clamped - 1];
-  const rawEnd = clamped < starts.length ? starts[clamped] - 1 : src.length;
+  let curLine = 1, lineStart = 0, rawEnd = srcLen, ctxLine = 1, contextAfter = 0;
+  const targetCtx = want + 4;
+  for (let i = 0; i < srcLen; i++) {
+    if (src.charCodeAt(i) !== 10) continue;
+    if (curLine === want) rawEnd = i;
+    curLine++;
+    const nextStart = i + 1;
+    if (curLine <= want) lineStart = nextStart;
+    if (curLine <= targetCtx) { ctxLine = curLine; contextAfter = nextStart; }
+    else break;
+  }
+  const clamped = Math.min(want, curLine);
+  if (clamped < want) {
+    // Reached EOF before `want`: lineStart is already the start of the last line, rawEnd is srcLen.
+    rawEnd = srcLen;
+  }
   const lineEnd = rawEnd > lineStart && src.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
-  const ctxLine = Math.min(starts.length, clamped + 4);
-  const contextAfter = starts[ctxLine - 1];
   if (length > 0 && col != null && col > 0) {
     const start = Math.min(lineEnd, lineStart + col - 1);
     const end = Math.min(lineEnd, start + length);
@@ -429,22 +500,19 @@ export function lineRange(text, line, col = null, length = 0) {
   return { line: clamped, start: lineStart, end: lineEnd, contextAfter };
 }
 
-// Convert a UTF-8 byte offset within a single JS string line to its UTF-16 code-unit index (handles CJK/emoji accurately).
-function utf8ByteToUtf16(str, byteOffset) {
-  let bytes = 0, i = 0;
-  while (i < str.length && bytes < byteOffset) {
-    const cp = str.codePointAt(i);
-    bytes += cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
-    i += cp > 0xffff ? 2 : 1;
-  }
-  return i;
-}
-
 // Parse `rg --json` stdout into flat content-search matches, capped at `limit`.
 export function parseRgJson(stdout, limit = 200) {
   const matches = [];
   let truncated = false;
-  for (const rawLine of String(stdout ?? "").split(/\r?\n/)) {
+  const text = String(stdout ?? "");
+  let pos = 0;
+  const textLen = text.length;
+  while (pos < textLen) {
+    let nl = text.indexOf("\n", pos);
+    if (nl < 0) nl = textLen;
+    const endIdx = nl > pos && text.charCodeAt(nl - 1) === 13 ? nl - 1 : nl;
+    const rawLine = text.slice(pos, endIdx);
+    pos = nl + 1;
     if (!rawLine) continue;
     let ev;
     try { ev = JSON.parse(rawLine); } catch { continue; }
@@ -459,21 +527,39 @@ export function parseRgJson(stdout, limit = 200) {
     const clean = lineText.replace(/\r?\n$/, "");
     const subs = Array.isArray(d.submatches) ? d.submatches : [];
     const ranges = [];
-    for (const s of subs) {
+    // Advance a single UTF-8 byte -> UTF-16 index cursor across ascending submatches.
+    let cBytes = 0, cIdx = 0;
+    const cleanLen = clean.length;
+    const advanceTo = (byteOffset) => {
+      if (byteOffset < cBytes) { cBytes = 0; cIdx = 0; }
+      while (cIdx < cleanLen && cBytes < byteOffset) {
+        const c = clean.charCodeAt(cIdx);
+        if (c <= 0x7f) { cBytes += 1; cIdx += 1; }
+        else if (c <= 0x7ff) { cBytes += 2; cIdx += 1; }
+        else if (c >= 0xd800 && c <= 0xdbff) { cBytes += 4; cIdx += 2; }
+        else { cBytes += 3; cIdx += 1; }
+      }
+      return cIdx;
+    };
+    for (let k = 0; k < subs.length; k++) {
+      const s = subs[k];
       if (typeof s?.start !== "number" || typeof s?.end !== "number" || s.end <= s.start) continue;
-      const start = utf8ByteToUtf16(clean, s.start);
-      const end = utf8ByteToUtf16(clean, s.end);
+      const start = advanceTo(s.start);
+      const end = advanceTo(s.end);
       if (end > start) ranges.push([start, end]);
     }
     const first = ranges[0];
     const col = first ? first[0] + 1 : 1;
     const length = first ? first[1] - first[0] : 0;
-    const leadWs = clean.length - clean.trimStart().length;
+    const leadWs = cleanLen - clean.trimStart().length;
     const snippet = clean.slice(leadWs);
     const clip = snippet.length > 180 ? snippet.slice(0, 180) : snippet;
-    const snipRanges = ranges
-      .map(([a, b]) => [Math.max(0, a - leadWs), Math.min(clip.length, b - leadWs)])
-      .filter(([a, b]) => b > a);
+    const snipRanges = [];
+    for (let k = 0; k < ranges.length; k++) {
+      const a = Math.max(0, ranges[k][0] - leadWs);
+      const b = Math.min(clip.length, ranges[k][1] - leadWs);
+      if (b > a) snipRanges.push([a, b]);
+    }
     matches.push({ path, line, col, length, snippet: clip, ranges: snipRanges });
   }
   return { matches, truncated };

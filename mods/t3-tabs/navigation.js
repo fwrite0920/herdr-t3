@@ -550,6 +550,7 @@ export function navigation(beforeAsk = (_cx) => {}, core = { spaces, panes, agen
       else if (command === "tab-prev") walkTabs(-1);
     },
     // Only the strip tracks: the layout's other copies just ask what to draw.
+    trackOnly() { track(); },
     frame(trackFrame = true) {
       if (trackFrame) track();
       const w = work(), tabs = visibleTabs(w);

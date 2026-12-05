@@ -2,6 +2,10 @@
 
 [English](CHANGELOG.md) · 中文
 
+## 2026-12-05
+
+- **Windows 原生 WSL**：Files 文件树和预览、终端路径直达、项目图标、Sessions 和 Antigravity 标题使用 **This computer** 选中的发行版。Files 可复制 Windows 路径、用 Windows 默认应用打开或在资源管理器定位。开发端口显示该发行版监听的端口，并在 Windows 浏览器打开。Changes 区分仅大小写不同的 Linux worktree 路径。
+
 ## 2026-11-30
 
 - **Files** 在 WSL 机器上（机器名带 `wsl`）：文件或目录右键菜单、二进制文件卡片新增 **Copy Windows path**，**Reveal in File Explorer** 与 **Open in default app** 也可用。三者都向该机器自己的 `wslpath -w` 查询（它知道发行版），得到 `\\wsl.localhost\<发行版>\home\...`，可直接在 Windows 打开；其他远程机器会明确提示无法转换，而不是复制一个错误路径。WSL 文件在工具栏也会出现 Open in default app。

@@ -10,6 +10,8 @@ const parserSrc = fs.readFileSync(path.join(__dirname, "parser.js"), "utf8")
 const linkSrc = fs.readFileSync(path.join(__dirname, "link.js"), "utf8")
   .replace(/^import [^;]*;\r?\n/gm, "")
   .replace(/^export (async function|function|const) /gm, "$1 ");
+const workspaceSrc = fs.readFileSync(path.join(__dirname, "workspace.js"), "utf8")
+  .replace(/^import [^;]*;\r?\n/gm, "").replace(/^export /gm, "");
 
 const ctx = vm.createContext({});
 vm.runInContext(parserSrc + "\nglobalThis.p = { BINARY, normPath, parseLinkPlace, resolveLinkPath, resolveSpaceRoot, relativeToRoot };", ctx);
@@ -63,7 +65,7 @@ async function checkHandleLink() {
     exec: async (cmd, args, opts) => (cmd === "test" && args[0] === "-f" && opts.on === "vps" && args[1] === "/srv/app/api/x.py" ? { code: 0 } : { code: 1 }),
     fs: { stat: async (fp) => existing.has(fp) ? { isFile: () => true } : Promise.reject(new Error("ENOENT")) },
   });
-  vm.runInContext(linkSrc, linkCtx);
+  vm.runInContext(workspaceSrc + "\n" + linkSrc, linkCtx);
 
   // Local file with :line:col inside space opens in t3-files
   const res1 = await linkCtx.handleLink({
@@ -101,6 +103,20 @@ async function checkHandleLink() {
   // URL or binary passes through
   assert.equal(await linkCtx.handleLink({ link: { kind: "url", raw: "https://herdr.dev", url: "https://herdr.dev" }, source: { tab: "t1" } }), "pass");
   assert.equal(await linkCtx.handleLink({ link: { kind: "file", raw: "docs/a.pdf", path: "D:/Code/proj/docs/a.pdf" }, source: { tab: "t1", space: "s1" } }), "pass");
+
+  const guest = { ...sp, folder: "/home/dev/项目" };
+  const wslScope = vm.createContext({ ...linkCtx,
+    spaces: () => [guest], panes: () => [], settings: () => ({ wsl: "Ubuntu-24.04" }),
+    exec: async (cmd, args, opts) => ({ code: cmd === "test" && args[0] === "-f" && args[1] === "/home/dev/项目/a b.txt" && opts.on === null ? 0 : 1 }),
+  });
+  vm.runInContext(workspaceSrc + "\n" + linkSrc, wslScope);
+  const result = await wslScope.handleLink({
+    link: { kind: "file", path: "/home/dev/项目/a b.txt", raw: "a b.txt:7" },
+    source: { space: sp.id, tab: "t1", machine: null, cwd: guest.folder },
+  });
+  assert.equal(result, "handled");
+  assert.equal(shared["t3.filesOpen"].path, "a b.txt");
+  assert.equal(shared["t3.filesOpen"].line, 7);
 }
 
 checkHandleLink().then(() => {

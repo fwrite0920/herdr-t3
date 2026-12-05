@@ -45,18 +45,20 @@ function place(s) {
 
 // A space's checkout: "main" (a repo's own), "linked" (a worktree), or null.
 async function checkout(folder, on) {
-  const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder, on });
-  const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: folder, on });
+  const [top, common] = await Promise.all([
+    exec("git", ["rev-parse", "--show-toplevel"], { cwd: folder, on }),
+    exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: folder, on }),
+  ]);
   if (top.code !== 0 || common.code !== 0) return null;
   return common.stdout.trim() === `${top.stdout.trim()}/.git` ? "main" : "linked";
 }
 
 // The nearest live agent above `address`, through what isn't one (a shell between them), as the tab bar reads it.
-function above(address, all, every) {
-  const byAddress = new Map(all.map((k) => [k.address, k])), seen = new Set();
+function above(address, byAddress, agentByAddr) {
+  const seen = new Set();
   let k = byAddress.get(byAddress.get(address)?.parent);
   while (k?.state === "live" && !seen.has(k.address)) {
-    const a = every.find((x) => x.address === k.address);
+    const a = agentByAddr.get(k.address);
     if (a) return a;
     seen.add(k.address);
     k = byAddress.get(k.parent);
@@ -67,15 +69,18 @@ function above(address, all, every) {
 // An agent's menu, wherever it's right-clicked (an Inbox card, an Agents row, the tab bar's title): what it can do now, as
 // T3's thread actions. Settle and Snooze are the Inbox's (docs/adr/0002): with Lists chosen they aren't offered.
 function agentItems(address) {
-  const all = terminals(), every = agents(), k = all.find((t) => t.address === address), a = every.find((x) => x.address === address);
+  const all = terminals(), every = agents();
+  const byAddress = new Map(all.map((t) => [t.address, t]));
+  const agentByAddr = new Map(every.map((x) => [x.address, x]));
+  const k = byAddress.get(address), a = agentByAddr.get(address);
   if (!k) return [];
   const inbox = sidebarParts(layout()).stack?.active !== "lists";
   const kids = subAgents(every, all)(address), own = ownStatus(a?.status, address, all);
   const busy = [own, ...kids].some((s) => s === "working" || s === "blocked");
-  const parent = k.parent && all.find((t) => t.address === k.parent);
-  const head = a && above(address, all, every);
+  const parent = k.parent && byAddress.get(k.parent);
+  const head = a && above(address, byAddress, agentByAddr);
   // Rename names the tab: only for its lone agent, whose name the tab's would be, and not when Pi names it (name.js).
-  const heads = a ? every.filter((x) => x.tab === a.tab && above(x.address, all, every)?.tab !== a.tab) : [];
+  const heads = a ? every.filter((x) => x.tab === a.tab && above(x.address, byAddress, agentByAddr)?.tab !== a.tab) : [];
   const rename = heads.length === 1 && heads[0] === a && !k.labels?.["pi.session"];
   const pinned = pinList().includes(address), napping = Number(k.labels?.snoozed) > Date.now();
   // The settle key acts on the agent in view, so its key shows only there.

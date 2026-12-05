@@ -15,13 +15,29 @@ export const STATUS = { A: "#22c55e", D: "#ef4444", M: "#f59e0b", R: "#3b82f6", 
 
 // Names as people read them, case aside, digit runs by value. Keys are made once per entry: regexes per comparison exceed
 // Herdr's script budget on a folder of 12k entries. shortcut: digit runs past 16 digits compare as text; pad more if needed.
-const sortKey = (name) => name.toLowerCase().replace(/\d+/g, (d) => d.padStart(16, "0"));
+const DIGIT_RE = /\d+/g;
+const sortKey = (name) => {
+  const lower = name.toLowerCase();
+  for (let i = 0; i < lower.length; i++) {
+    const c = lower.charCodeAt(i);
+    if (c >= 48 && c <= 57) return lower.replace(DIGIT_RE, (d) => d.padStart(16, "0"));
+  }
+  return lower;
+};
 const keyed = (x, y, a, b) => x < y ? -1 : x > y ? 1 : a.length - b.length || (a < b ? -1 : a > b ? 1 : 0);
 export const naturalCompare = (a, b) => keyed(sortKey(a), sortKey(b), a, b);
 /** Folders before files, each by its natural name. */
 export function sortEntries(entries) {
-  return entries.map((e) => ({ e, k: sortKey(e.name) }))
-    .sort((p, q) => Number(q.e.dir) - Number(p.e.dir) || keyed(p.k, q.k, p.e.name, q.e.name)).map((p) => p.e);
+  const n = entries.length;
+  const pairs = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const e = entries[i];
+    pairs[i] = { e, k: sortKey(e.name) };
+  }
+  pairs.sort((p, q) => (q.e.dir ? 1 : 0) - (p.e.dir ? 1 : 0) || keyed(p.k, q.k, p.e.name, q.e.name));
+  const out = new Array(n);
+  for (let i = 0; i < n; i++) out[i] = pairs[i].e;
+  return out;
 }
 
 /**
@@ -33,7 +49,9 @@ export function sortEntries(entries) {
 export function treeRows(childrenOf, isOpen) {
   const out = [];
   const walk = (rel, depth) => {
-    for (const e of childrenOf(rel)) {
+    const list = childrenOf(rel);
+    for (let i = 0; i < list.length; i++) {
+      const e = list[i];
       const top = e.path ?? (rel ? `${rel}/${e.name}` : e.name);
       let path = top, name = e.name, last = e;
       for (let kids; last.dir && last.flat !== false && isOpen(path) && (kids = childrenOf(path)).length === 1 && kids[0].dir && kids[0].flat !== false;) {
@@ -50,23 +68,88 @@ export function treeRows(childrenOf, isOpen) {
 
 /** Paths ({ path } and anything else) as treeRows' folders: each folder's entries in the order their paths first come. */
 export function pathEntries(leaves) {
-  const kids = new Map([["", []]]);
-  for (const leaf of leaves) {
-    const parts = leaf.path.split("/");
-    for (let i = 1; i < parts.length; i++) {
-      const path = parts.slice(0, i).join("/");
-      if (kids.has(path)) continue;
-      kids.set(path, []);
-      kids.get(parts.slice(0, i - 1).join("/")).push({ name: parts[i - 1], dir: true, path });
+  const root = [];
+  const kids = new Map([["", root]]);
+  let lastDir = "";
+  let lastList = root;
+  for (let k = 0; k < leaves.length; k++) {
+    const leaf = leaves[k], full = leaf.path;
+    const lastSlash = full.lastIndexOf("/");
+    if (lastSlash < 0) {
+      root.push({ ...leaf, name: full, dir: false });
+      continue;
     }
-    kids.get(parts.slice(0, -1).join("/")).push({ ...leaf, name: parts.at(-1), dir: false });
+    const dirPath = full.slice(0, lastSlash);
+    const fileName = full.slice(lastSlash + 1);
+    if (dirPath === lastDir) {
+      lastList.push({ ...leaf, name: fileName, dir: false });
+      continue;
+    }
+    let parentList = kids.get(dirPath);
+    if (!parentList) {
+      let parent = "", pList = root, start = 0;
+      let slash = full.indexOf("/");
+      while (slash >= 0 && slash <= lastSlash) {
+        const seg = full.slice(start, slash);
+        const path = parent ? `${parent}/${seg}` : seg;
+        let list = kids.get(path);
+        if (!list) {
+          list = [];
+          kids.set(path, list);
+          pList.push({ name: seg, dir: true, path });
+        }
+        parent = path;
+        pList = list;
+        start = slash + 1;
+        slash = full.indexOf("/", start);
+      }
+      parentList = pList;
+    }
+    lastDir = dirPath;
+    lastList = parentList;
+    parentList.push({ ...leaf, name: fileName, dir: false });
   }
   return kids;
 }
 
+const ROW_INDEX = new WeakMap();
+
 /** The row showing `path`: its own, or the flattened row it's a folder of. -1 if none does. */
 export function rowAt(rows, path) {
-  return rows.findIndex((r) => r.path === path || (r.path.startsWith(`${path}/`) && `${path}/`.startsWith(`${r.top}/`)));
+  const n = rows.length;
+  if (!n) return -1;
+  let state = ROW_INDEX.get(rows);
+  if (state && state.len === n && state.first === rows[0] && state.last === rows[n - 1]) {
+    if (state.map) {
+      const hit = state.map.get(path);
+      return hit !== undefined ? hit : -1;
+    }
+    // Second lookup on the same rows array: build an O(1) lookup map including flattened prefixes.
+    const map = new Map();
+    for (let i = 0; i < n; i++) {
+      const r = rows[i];
+      if (!map.has(r.path)) map.set(r.path, i);
+      if (r.top && r.top !== r.path) {
+        const prefix = r.top;
+        if (!map.has(prefix)) map.set(prefix, i);
+        for (let at = r.path.indexOf("/", prefix.length); at >= 0; at = r.path.indexOf("/", at + 1)) {
+          const mid = r.path.slice(0, at);
+          if (!map.has(mid)) map.set(mid, i);
+        }
+      }
+    }
+    state.map = map;
+    const hit = map.get(path);
+    return hit !== undefined ? hit : -1;
+  }
+  ROW_INDEX.set(rows, { len: n, first: rows[0], last: rows[n - 1], map: null });
+  const pathSlash = `${path}/`;
+  for (let i = 0; i < n; i++) {
+    const r = rows[i];
+    if (r.path === path) return i;
+    if (r.top !== r.path && r.path.startsWith(pathSlash) && pathSlash.startsWith(`${r.top}/`)) return i;
+  }
+  return -1;
 }
 
 /**
@@ -123,13 +206,14 @@ export function treeRow(t, mod, row, id, { selected = false, focused = false, st
 
 // The letter in its status's color (from theme ANSI/semantic palette when available, avoiding harsh neon hexes on dark themes).
 export function statusBadge(letter, t = null) {
-  const map = t ? {
-    A: t.ansi2 || STATUS.A,
-    D: t.ansi1 || STATUS.D,
-    M: t.ansi3 || t.blocked || STATUS.M,
-    R: t.ansi4 || t.accent || STATUS.R,
-    C: t.ansi4 || t.accent || STATUS.C,
-  } : STATUS;
-  const color = map[letter] ?? map.M;
+  let color;
+  if (t) {
+    if (letter === "A") color = t.ansi2 || STATUS.A;
+    else if (letter === "D") color = t.ansi1 || STATUS.D;
+    else if (letter === "R" || letter === "C") color = t.ansi4 || t.accent || STATUS.R;
+    else color = t.ansi3 || t.blocked || STATUS.M;
+  } else {
+    color = STATUS[letter] ?? STATUS.M;
+  }
   return div().h(16).min_w(16).px(3).flex_none().flex().items_center().justify_center().rounded(4).font_medium().text_size(10).text_color(color).bg(color + "1a").child(letter);
 }
