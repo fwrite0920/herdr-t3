@@ -518,7 +518,7 @@ export default class Sessions extends View {
     return h_flex().id(`tag-${rowKey}-${j}`).h(18).px(5).gap(3).flex_none().items_center().rounded(4).bg(t.raised).text_size(10.5).text_color(t.muted)
       .on_click((_e, cx) => { cx.stop_propagation(); this.tagOnly = tag; cx.notify(); })
       .child(div().child(`#${tag}`))
-      .child(div().text_size(9).text_color(t.dim).hover((s) => s.text_color(t.ansi1))
+      .child(div().text_size(10).text_color(t.dim).hover((s) => s.text_color(t.ansi1))
         .on_click((_e, cx) => {
           cx.stop_propagation();
           const next = this.tagsOf(session).filter((x) => x !== tag);
@@ -539,7 +539,7 @@ export default class Sessions extends View {
       .when(Boolean(iconPath), (el) => el.child(svg(iconPath).size(11).text_color(color || t.foreground).flex_none()))
       .child(div().text_size(11).font_medium().child(label))
       .when(count > 0, (el) => el.child(
-        div().px(4).py(0.5).rounded(3).text_size(9.5).font_medium()
+        div().px(4).py(0.5).rounded(3).text_size(10).font_medium()
           .when(active, (s) => s.bg(t.background).text_color(color || t.accent))
           .when(!active, (s) => s.bg(t.raised).text_color(t.dim))
           .child(String(count))
@@ -550,7 +550,7 @@ export default class Sessions extends View {
     return h_flex().w_full().items_center().gap(6).pt(6).pb(2).px(4)
       .child(svg("mods/t3-sessions/icons/clock.svg").size(11).text_color(t.dim).flex_none())
       .child(div().text_size(11).font_bold().text_color(t.muted).child(label))
-      .child(div().px(4).py(0.5).rounded(3).bg(t.raised).text_size(9.5).text_color(t.dim).child(String(count)))
+      .child(div().px(4).py(0.5).rounded(3).bg(t.raised).text_size(10).text_color(t.dim).child(String(count)))
       .child(div().flex_1().h(1).bg(t.border));
   }
 
@@ -563,33 +563,31 @@ export default class Sessions extends View {
     const isWsl = String(session.id).startsWith("wsl/") || String(session.cwd).startsWith("/home");
     const cardHover = t.foreground + "12";
 
-    return div().id(`session-${rowKey}`).flex().flex_col().flex_none().w_full().min_w(0).gap(5).p(8).rounded(6)
+    return div().id(`session-${rowKey}`).flex().flex_col().flex_none().w_full().min_w(0).gap(5).p(9).rounded(6)
       .bg(t.raised)
-      .border_1()
-      .border_color(tagging ? t.accent : t.border)
+      .when(tagging, (el) => el.border_1().border_color(t.accent))
       .when(!tagging, (el) => el.cursor_pointer()
-        .hover((s) => s.bg(cardHover).border_color(t.border))
+        .hover((s) => s.bg(cardHover))
         .on_click(() => this.resume(session)))
       // Row 1: Agent Pill + Title + Quick Action "恢复"
       .child(h_flex().w_full().min_w(0).gap(6).items_center()
         // Agent badge
-        .child(h_flex().h(18).px(5).gap(3).flex_none().items_center().rounded(4).bg(t.background).border_1().border_color(t.border)
-          .child(svg(agent.icon || "mods/t3-sessions/icons/sparkles.svg").size(10).text_color(agent.color).flex_none())
-          .child(div().text_size(9.5).font_medium().text_color(t.foreground).child(agent.label)))
+        .child(h_flex().h(18).pl(1).pr(3).gap(3).flex_none().items_center().rounded(4)
+          .child(svg(agent.icon || "mods/t3-sessions/icons/sparkles.svg").size(11).text_color(agent.color).flex_none())
+          .child(div().text_size(10.5).font_medium().text_color(t.muted).child(agent.label)))
         // Title
         .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_medium().text_color(t.foreground)
           .child(session.title || "(无标题会话)"))
         // Quick Resume Button
         .when(!tagging, (el) => el.child(
-          h_flex().id(`btn-resume-${rowKey}`).h(18).px(6).gap(3).flex_none().items_center().rounded(4)
-            .bg(t.background).border_1().border_color(t.border)
-            .hover((s) => s.bg(cardHover).border_color(t.accent))
+          h_flex().id(`btn-resume-${rowKey}`).h(18).px(4).gap(3).flex_none().items_center().rounded(4)
+            .hover((s) => s.bg(cardHover))
             .on_click((_e, cx) => {
               cx.stop_propagation();
               this.resume(session);
             })
             .child(svg("mods/t3-sessions/icons/terminal.svg").size(10).text_color(t.muted).flex_none())
-            .child(div().text_size(10).font_medium().text_color(t.foreground).child("恢复 ↗"))
+            .child(div().text_size(10.5).font_medium().text_color(t.muted).child("恢复 ↗"))
         )))
       // Row 2: Metadata (Time · Folder · WSL · Add Tag)
       .child(h_flex().w_full().min_w(0).gap(5).items_center().text_size(11).text_color(t.dim)
@@ -602,14 +600,14 @@ export default class Sessions extends View {
           .when(!away, (el) => el.text_color(t.muted))
           .child(short(session.cwd) || "全局 / 未记录目录"))
         .when(isWsl, (el) => el.child(
-          div().px(4).py(0.5).rounded(4).bg(t.background).border_1().border_color(t.border).text_size(9).font_medium().text_color(t.dim).child("WSL")
+          div().px(2).text_size(10).font_medium().text_color(t.dim).child("WSL")
         ))
         .when(!tagging, (el) => el.child(
           h_flex().id(`tag-add-${rowKey}`).h(18).px(4).gap(2).flex_none().items_center().rounded(4)
             .hover((s) => s.bg(cardHover).text_color(t.accent))
             .on_click((_e, cx) => { cx.stop_propagation(); this.startTag(session, cx); })
-            .child(svg("mods/t3-sessions/icons/tag.svg").size(9).text_color(t.dim).flex_none())
-            .child(div().text_size(9.5).child("+标签"))
+            .child(svg("mods/t3-sessions/icons/tag.svg").size(10).text_color(t.dim).flex_none())
+            .child(div().text_size(10.5).child("+标签"))
         )))
       // Row 3: Tag editor (when tagging is active)
       .when(tagging, (el) => el.child(
@@ -811,7 +809,7 @@ export default class Sessions extends View {
           .child(v_flex().flex_1().p(8).gap(3).rounded(6).bg(t.raised).border(1).border_color(t.border)
             .child(h_flex().items_center().gap(4)
               .child(svg("mods/t3-sessions/icons/layers.svg").size(11).text_color(t.muted).flex_none())
-              .child(div().text_size(9.5).font_bold().text_color(t.muted).child("CONTEXT")))
+              .child(div().text_size(10.5).font_medium().text_color(t.muted).child("CONTEXT")))
             .child(div().text_size(13).font_bold().text_color(t.foreground).child(`${formatTok(totalTok)} / ${tel.maxCtx || "1M"}`))
             .child(h_flex().gap(4).items_center()
               .child(div().text_size(10.5).font_medium().text_color(pct >= 80 ? ctxColor : t.muted).child(`${pct.toFixed(1)}%`))
@@ -823,7 +821,7 @@ export default class Sessions extends View {
           .child(v_flex().flex_1().p(8).gap(3).rounded(6).bg(t.raised).border(1).border_color(t.border)
             .child(h_flex().items_center().gap(4)
               .child(svg("mods/t3-sessions/icons/zap.svg").size(11).text_color(t.muted).flex_none())
-              .child(div().text_size(9.5).font_bold().text_color(t.muted).child("CACHE HIT")))
+              .child(div().text_size(10.5).font_medium().text_color(t.muted).child("CACHE HIT")))
             .child(div().text_size(13).font_bold().text_color(t.foreground).child(totalTok > 0 ? `${tel.hitRate}%` : "—"))
             .child(div().text_size(10).text_color(t.muted).truncate().child(tel.cacheSaved ? `cache ${formatTok(cacheTok)} · 省 ${tel.cacheSaved}` : `cache ${formatTok(cacheTok)}`))))
         .child(h_flex().w_full().gap(6)
@@ -831,7 +829,7 @@ export default class Sessions extends View {
           .child(v_flex().flex_1().p(8).gap(3).rounded(6).bg(t.raised).border(1).border_color(t.border)
             .child(h_flex().items_center().gap(4)
               .child(svg("mods/t3-sessions/icons/database.svg").size(11).text_color(t.muted).flex_none())
-              .child(div().text_size(9.5).font_bold().text_color(t.muted).child("EST. COST")))
+              .child(div().text_size(10.5).font_medium().text_color(t.muted).child("EST. COST")))
             .child(div().text_size(13).font_bold().text_color(t.foreground).child(totalTok > 0 ? (tel.sessionCost || tel.cost || "$0.00") : "—"))
             .child(div().text_size(10).text_color(t.muted).truncate().child(
               totalTok > 0
@@ -841,7 +839,7 @@ export default class Sessions extends View {
           .child(v_flex().flex_1().p(8).gap(3).rounded(6).bg(t.raised).border(1).border_color(t.border)
             .child(h_flex().items_center().gap(4)
               .child(svg("mods/t3-sessions/icons/clock.svg").size(11).text_color(t.muted).flex_none())
-              .child(div().text_size(9.5).font_bold().text_color(t.muted).child("LATENCY & LOOP")))
+              .child(div().text_size(10.5).font_medium().text_color(t.muted).child("LATENCY & LOOP")))
             .child(div().text_size(13).font_bold().text_color(t.foreground).child(totalTok > 0 ? (tel.ttft || "1.0s") : "—"))
             .child(div().text_size(10).text_color(t.muted).truncate().child(
               totalTok > 0

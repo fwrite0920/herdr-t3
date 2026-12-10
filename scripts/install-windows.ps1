@@ -36,7 +36,12 @@ Get-ChildItem -File "$src\extras\themes\*.json" | ForEach-Object {
 
 # 3. Install herdr-t3 layout
 Copy-Item -Force "$src\layouts\herdr-t3.svg" "$app\layouts\herdr-t3.svg"
+$oldTheme = $null
+if (Test-Path "$app\layouts\herdr-t3.json") {
+  try { $oldTheme = (Get-Content -Raw "$app\layouts\herdr-t3.json" | ConvertFrom-Json).theme } catch { }
+}
 $layoutObj = Get-Content -Raw "$src\layouts\herdr-t3.json" | ConvertFrom-Json
+if ($oldTheme) { $layoutObj.theme = $oldTheme }
 $layoutJson = $layoutObj | ConvertTo-Json -Depth 20
 [System.IO.File]::WriteAllText("$app\layouts\herdr-t3.json", $layoutJson.Replace("`r`n", "`n"), (New-Object System.Text.UTF8Encoding($false)))
 

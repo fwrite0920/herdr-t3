@@ -2,6 +2,16 @@
 
 English · [中文](CHANGELOG.zh-CN.md)
 
+## 2026-12-10
+
+- **Sessions and Git read with less noise**: a Sessions history row is one card again, not three nested pills — the agent name, **恢复** and the WSL badge lose their boxes, while their 9–10px labels step up to 10–10.5px and the row gets 1px more padding. The four stat labels in the inspector (CONTEXT, CACHE HIT, EST. COST, LATENCY & LOOP) use 10.5px medium instead of 9.5px bold. In **Git**, each commit row is 48px instead of 44 with a wider gap between its two lines, the log list spaces rows by 2, and the `↑ local` / `merge` pills use 10px.
+- **The Windows installer keeps your theme**: `scripts/install-windows.ps1` carries the installed layout's `theme` choice across an install, as `scripts/update.sh` already did, instead of resetting it to the layout's default.
+- **`omarchy` dark reads easier at night**: blue links and paths go from 3.1:1 to 5.8:1 on cards, `dim` from 4.5:1 to 5.6:1, borders from 1.30 to 1.48, chrome and popovers step off their surfaces (1.03), hover becomes visible (1.07 on cards), and the foreground softens from 13.3:1 to 11.9:1.
+- **Lists' Agents rows lose their left bar**: the 2px colour strip at the row's left edge is gone; the status mark at the row's end already says the same thing.
+- **Spaces rows lose their left bar**: the selected space no longer draws an accent strip at its left edge; the filled row already shows the choice.
+- **Changes' diff is easier to tell apart**: added and removed lines use a 17% tint on dark (9% on light, where more would drop gold type tokens below AA), a 3px edge in the brighter ANSI green/red, and word-level emphasis that keeps the token at AA.
+- **Changes' code reads at a glance**: diff code is 12.5px on a 22px row instead of 11.5px on 20, and dark themes draw syntax from the bright half of their palette (keywords, strings, numbers), so tokens no longer sit in the same muted range as plain text.
+
 ## 2026-12-05
 
 - **Native WSL on Windows**: Files browsing, previews, terminal links, project icons, Sessions, and Antigravity titles follow the distro selected for **This computer**. Files can copy Windows paths and open or reveal files on the Windows desktop. Live Ports lists the distro's listeners and opens them in the host browser. Changes keeps distinct Linux worktree paths separate by case.

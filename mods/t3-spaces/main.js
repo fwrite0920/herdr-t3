@@ -440,8 +440,7 @@ export default class Spaces extends View {
           .child(g ? this.gitTail(g, tree, w.name, t, w.id, ghost) : div().flex_1())
           .when(Boolean(statusDot), (el) => el.child(statusDot))
           .when(kids > 0, el => el.child(this.foldButton(t, foldId, g.repo, hiding, ghost))),
-      )
-      .when(on, (el) => el.child(div().absolute().left(2).top(7).bottom(7).w(2).rounded(1).bg(t.accent)));
+      );
     if (ghost) return el;
     return stop(this, t, rowId, el
       .id(rowId)

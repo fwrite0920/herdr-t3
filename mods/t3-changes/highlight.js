@@ -86,7 +86,7 @@ export function languageFromPath(filePath) {
 
 const HEX_RGB_RE = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})/i;
 const LIGHT_HEX_CACHE = new Map();
-function isLightHex(hex) {
+export function isLightHex(hex) {
   const key = String(hex || "");
   let hit = LIGHT_HEX_CACHE.get(key);
   if (hit !== undefined) return hit;
@@ -106,22 +106,25 @@ const PALETTE_CACHE = new WeakMap();
 export function syntaxPalette(t) {
   if (t && typeof t === "object") {
     const cached = PALETTE_CACHE.get(t);
-    if (cached && cached.bg === t.background && cached.fg === t.foreground && cached.a4 === t.ansi4 && cached.a12 === t.ansi12) return cached.pal;
+    if (cached && cached.bg === t.background && cached.fg === t.foreground && cached.a4 === t.ansi4 && cached.a12 === t.ansi12
+      && cached.a9 === t.ansi9 && cached.a10 === t.ansi10 && cached.a11 === t.ansi11 && cached.a13 === t.ansi13 && cached.a14 === t.ansi14) return cached.pal;
   }
   const light = isLightHex(t?.background);
+  // Dark themes render syntax from their bright half, so tokens read above the card surface.
+  const d = !light;
   const pal = {
     plain: t?.foreground || "#d4d4d4",
-    keyword: t?.ansi5 || t?.accent || "#a292a3",
-    string: t?.ansi2 || "#8a9a7b",
+    keyword: (d && t?.ansi13) || t?.ansi5 || t?.accent || "#a292a3",
+    string: (d && t?.ansi10) || t?.ansi2 || "#8a9a7b",
     comment: t?.dim || "#848384",
     // Dark themes like omarchy deepen ansi4 for terminal blue backgrounds; prefer bright blue ansi12 on dark surfaces.
-    function: (!light && t?.ansi12) ? t.ansi12 : (t?.ansi4 || t?.accent || "#9bb4c0"),
-    type: t?.ansi3 || t?.blocked || "#c4b28a",
-    number: t?.ansi1 || "#c4746e",
-    constant: t?.ansi6 || t?.ansi14 || "#8ea4a2",
-    tag: t?.ansi6 || t?.ansi4 || "#8ea4a2",
+    function: (d && t?.ansi12) || t?.ansi4 || t?.accent || "#9bb4c0",
+    type: (d && t?.ansi11) || t?.ansi3 || t?.blocked || "#c4b28a",
+    number: (d && t?.ansi9) || t?.ansi1 || "#c4746e",
+    constant: (d && t?.ansi14) || t?.ansi6 || "#8ea4a2",
+    tag: (d && t?.ansi14) || t?.ansi6 || t?.ansi4 || "#8ea4a2",
   };
-  if (t && typeof t === "object") PALETTE_CACHE.set(t, { bg: t.background, fg: t.foreground, a4: t.ansi4, a12: t.ansi12, pal });
+  if (t && typeof t === "object") PALETTE_CACHE.set(t, { bg: t.background, fg: t.foreground, a4: t.ansi4, a12: t.ansi12, a9: t.ansi9, a10: t.ansi10, a11: t.ansi11, a13: t.ansi13, a14: t.ansi14, pal });
   return pal;
 }
 

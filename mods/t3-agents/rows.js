@@ -222,7 +222,6 @@ export function agentEntries(view, t, { list, all, shown, ps, now, viewing, byPr
     const lead = (subs.length ? button(t, ghost ? undefined : iconId, { size: "tiny", surface: "row", label: view.isFolded(a.address) ? "Expand sub-agents" : "Collapse sub-agents", hot: !ghost && view.hot === iconId })
       : h_flex().size(16).flex_none().items_center().justify_center()).when(Boolean(pic), el => el.child(pic));
     const time = div().flex_none().text_size(12).text_color(t.dim).opacity(offer ? 0 : 1).transition("opacity", MOTION).when(Boolean(when), el => el.child(duration(now - when)));
-    const rowBar = on ? t.accent : st === "blocked" ? t.blocked : st === "working" ? t.working : null;
     const base = h_flex()
       .relative()
       .w_full().min_w(0)
@@ -234,7 +233,6 @@ export function agentEntries(view, t, { list, all, shown, ps, now, viewing, byPr
       .gap(10)
       .when(on, (el) => el.bg(t.selected))
       .when(!on && st === "blocked", (el) => el.bg(t.blocked + "0d"))
-      .when(Boolean(rowBar), (el) => el.child(div().absolute().left(2).top(8).bottom(8).w(2).rounded(1).bg(rowBar)))
       .child(ghost ? lead : lead.id(iconId)
         .when(subs.length > 0, el => el.on_click((_e, cx) => {
           cx.stop_propagation();

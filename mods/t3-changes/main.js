@@ -16,12 +16,12 @@ import {
   buildWorkingDiffArgs, diffRows, formatAgentMention,
   buildChangeTree, orderedTreeFiles, expandAncestors,
 } from "./model.js";
-import { colorizeDiffRows, syntaxPalette, wrapRowLines } from "./highlight.js";
+import { colorizeDiffRows, isLightHex, syntaxPalette, wrapRowLines } from "./highlight.js";
 
 const MOD = "mods/t3-changes";
 const LOG_PAGE = 80;
 const SPLIT_MIN = 90, SPLIT_MAX = 440;
-const ROW_H = 20;
+const ROW_H = 22;
 const DIFF_GUTTER_W = 76; // 2px bar + 30px oldNum + 30px newNum + 14px sign
 const MEASURED_NARROW = "0".repeat(100);
 const MEASURED_WIDE = "中".repeat(100);
@@ -1106,10 +1106,13 @@ export default class Changes extends View {
     }
     const isAdd = kind === "+", isDel = kind === "-";
     const sign = isAdd ? "+" : isDel ? "−" : " ";
-    const signColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : t.dim;
-    const emphBg = isAdd ? t.ansi2 + "3d" : isDel ? t.ansi1 + "3d" : null;
-    const lineBg = isAdd ? t.ansi2 + "18" : isDel ? t.ansi1 + "18" : null;
-    const barColor = isAdd ? t.ansi2 : isDel ? t.ansi1 : null;
+    const light = isLightHex(t?.background);
+    const tint = light ? "18" : "2b";
+    const emph = light ? "24" : "2e";
+    const signColor = isAdd ? (t.ansi10 || t.ansi2) : isDel ? (t.ansi9 || t.ansi1) : t.dim;
+    const emphBg = isAdd ? t.ansi2 + emph : isDel ? t.ansi1 + emph : null;
+    const lineBg = isAdd ? t.ansi2 + tint : isDel ? t.ansi1 + tint : null;
+    const barColor = isAdd ? (t.ansi10 || t.ansi2) : isDel ? (t.ansi9 || t.ansi1) : null;
     const targetLine = newNum ?? oldNum;
     const canMentionLine = Boolean(filePath && targetLine != null);
     const renderSpans = (list) => (list && list.length
@@ -1128,7 +1131,7 @@ export default class Changes extends View {
       const h = wrappedLines.length * ROW_H;
       return h_flex().w_full().h(h).flex_none().items_start()
         .when(Boolean(lineBg), (e) => e.bg(lineBg))
-        .child(div().w(2).h_full().flex_none().when(Boolean(barColor), (e) => e.bg(barColor)))
+        .child(div().w(3).h_full().flex_none().when(Boolean(barColor), (e) => e.bg(barColor)))
         .child(gutter)
         .child(div().w(14).h(ROW_H).flex_none().flex().items_center().justify_center().font_bold().text_color(signColor).child(sign))
         .child(v_flex().flex_1().min_w(0).overflow_hidden().pr(10).children(
@@ -1137,7 +1140,7 @@ export default class Changes extends View {
 
     return h_flex().w_full().h(ROW_H).flex_none().items_center()
       .when(Boolean(lineBg), (e) => e.bg(lineBg))
-      .child(div().w(2).h_full().flex_none().when(Boolean(barColor), (e) => e.bg(barColor)))
+      .child(div().w(3).h_full().flex_none().when(Boolean(barColor), (e) => e.bg(barColor)))
       .child(gutter)
       .child(div().w(14).flex_none().text_center().font_bold().text_color(signColor).child(sign))
       .child(h_flex().flex_1().min_w(0).h_full().items_center().whitespace_nowrap().children(renderSpans(spans)));
@@ -1187,7 +1190,7 @@ export default class Changes extends View {
         }
         WRAP_SIZES_CACHE.set(rows, { cols, wideKey, len: rows.length, itemSizes });
       }
-      return div().id(`${wrapId}-box`).flex_1().min_h(0).relative().overflow_hidden().font_family(mono).text_size(11.5)
+      return div().id(`${wrapId}-box`).flex_1().min_h(0).relative().overflow_hidden().font_family(mono).text_size(12.5)
         .on_size_change((size, cx) => {
           const w = Math.floor(size.width / z);
           if (w > 60 && Math.abs(w - this.diffViewWidth) >= 2) {
@@ -1205,7 +1208,7 @@ export default class Changes extends View {
         .child(Scrollbar.vertical(wrapId).viewport_from_layout().absolute().inset_0());
     }
 
-    return div().id(`${id}-box`).flex_1().min_h(0).relative().font_family(mono).text_size(11.5)
+    return div().id(`${id}-box`).flex_1().min_h(0).relative().font_family(mono).text_size(12.5)
       .on_size_change((size, cx) => {
         const w = Math.floor(size.width / z);
         if (w > 60 && Math.abs(w - this.diffViewWidth) >= 2) {
@@ -1652,22 +1655,22 @@ export default class Changes extends View {
     const selected = this.selectedCommit?.sha === c.sha;
     const cardHover = t.foreground + "12", cardOn = t.foreground + "1f";
     const font = mono ?? settings().font_family ?? "JetBrains Mono";
-    return h_flex().id(`commit-row-${c.shortSha}-${i}`).h(44).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
+    return h_flex().id(`commit-row-${c.shortSha}-${i}`).h(48).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
       .when(selected, (el) => el.bg(cardOn))
       .when(!selected, (el) => el.hover((s) => s.bg(cardHover)))
       .on_click((_e, cx) => this.selectCommit(c, cx))
       .child(this.graphCell(c, lane, i, total, t))
-      .child(v_flex().flex_1().min_w(0).gap(2)
+      .child(v_flex().flex_1().min_w(0).gap(3)
         .child(h_flex().w_full().min_w(0).gap(5).items_center()
           .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(c.subject || "(no message)"))
           .when(Boolean(c.unpushed), (el) => el.child(
-            div().flex_none().px(4).py(0.5).rounded(4).bg(t.ansi2 + "1e").text_size(9.5).font_medium().text_color(t.ansi2).child("↑ local")))
+            div().flex_none().px(4).py(0.5).rounded(4).bg(t.ansi2 + "1e").text_size(10).font_medium().text_color(t.ansi2).child("↑ local")))
           .children(c.refs.slice(0, 3).map((r) => this.refPill(r, t)))
           .when(c.refs.length > 3, (el) => el.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${c.refs.length - 3}`))))
         .child(h_flex().w_full().min_w(0).gap(6).items_center().text_size(10.5)
           .child(div().flex_none().font_family(font).text_color(selected ? t.accent : t.muted).child(c.shortSha))
           .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(c.author))
-          .when(c.isMerge, (el) => el.child(div().flex_none().px(4).rounded(4).bg(t.raised).text_size(9.5).text_color(t.dim).child("merge")))
+          .when(c.isMerge, (el) => el.child(div().flex_none().px(4).rounded(4).bg(t.raised).text_size(10).text_color(t.dim).child("merge")))
           .child(div().flex_none().text_color(t.dim).child(c.relTime))))
       .child(div().id(`copy-sha-${c.shortSha}-${i}`).size(20).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
         .hover((s) => s.bg(cardHover))
@@ -1811,7 +1814,7 @@ export default class Changes extends View {
         v_flex().id("git-log-box").relative()
           .when(hasDetail, (e) => e.flex_none().h(listH).border_b(1).border_color(t.border))
           .when(!hasDetail, (e) => e.flex_1().min_h(0))
-          .child(v_flex().id("git-log-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
+          .child(v_flex().id("git-log-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(2)
             .when(visible.length > 0, (g) => g.children(visible.map((c, i) => this.commitRow(c, lanes[i], i, visible.length, t, mono))))
             .when(this.logHasMore && visible.length > 0, (g) => g.child(
               h_flex().id("log-load-more").h(28).mt(4).flex_none().items_center().justify_center().rounded(6).cursor_pointer()

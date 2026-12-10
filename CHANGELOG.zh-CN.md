@@ -2,6 +2,16 @@
 
 [English](CHANGELOG.md) · 中文
 
+## 2026-12-10
+
+- **Sessions 和 Git 读起来更安静**：Sessions 的历史会话行重新是一张卡片，而不是三层嵌套的小盒子——agent 名、**恢复** 和 WSL 徽章去掉边框与底色，9–10px 的标签抬到 10–10.5px，行内边距加 1px。Inspector 里四个统计标题（CONTEXT、CACHE HIT、EST. COST、LATENCY & LOOP）由 9.5px 加粗改为 10.5px 中等。**Git** 的 commit 行从 44px 增高到 48px，两行之间加宽间距，日志列表行距改为 2，`↑ local` / `merge` 徽章用 10px。
+- **Windows 安装器保留你的主题**：`scripts/install-windows.ps1` 现在和 `scripts/update.sh` 一样，安装时保留已装 layout 的 `theme` 选择，不再重置成 layout 的默认主题。
+- **`omarchy` 暗色夜里更省眼**：蓝色链接和路径在卡片上的对比度从 3.1:1 提到 5.8:1，`dim` 从 4.5:1 提到 5.6:1，边框从 1.30 提到 1.48，chrome 和弹层各自离开所在表面（1.03），悬停底色可见（卡片上 1.07），前景从 13.3:1 柔化到 11.9:1。
+- **Lists 的 Agents 行去掉左侧竖条**：行左缘那条 2px 状态条不再画；行尾的状态标记本来就在说同一件事。
+- **Spaces 行去掉左侧竖条**：选中的 space 不再在左缘画 accent 条；选中行本身已经有底色。
+- **Changes 的 diff 更容易分辨**：增删行底色在暗色下用 17%（浅色用 9%，再深会让金色类型字跌破 AA），左缘改成 3px 的亮 ANSI 绿/红，词级强调也保持 token 在 AA。
+- **Changes 的代码一眼能看清**：diff 代码从 11.5px/20 行高改为 12.5px/22 行高；暗色主题的语法色改用调色板的亮色一半（关键字、字符串、数字），不再和普通文字一样灰。
+
 ## 2026-12-05
 
 - **Windows 原生 WSL**：Files 文件树和预览、终端路径直达、项目图标、Sessions 和 Antigravity 标题使用 **This computer** 选中的发行版。Files 可复制 Windows 路径、用 Windows 默认应用打开或在资源管理器定位。开发端口显示该发行版监听的端口，并在 Windows 浏览器打开。Changes 区分仅大小写不同的 Linux worktree 路径。
