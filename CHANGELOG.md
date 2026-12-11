@@ -2,6 +2,11 @@
 
 English · [中文](CHANGELOG.zh-CN.md)
 
+## 2026-12-11
+
+- **Sessions' Inspector fits on one screen**: the EST. COST card is gone, Cache and Latency fold into one footer line under Context, and Workspace keeps only Host, Git and CWD. Context is one card: used share and remaining turns on one line, a single stacked bar (System / Tools / Messages / Results, with the unused window as its track) in one neutral ramp, the legend, and only the figures that exist — no tools per turn. The agent name and Turn lose their boxes.
+- **Changes uses fewer colours**: modified files and the UNSTAGED badge are neutral; added and staged stay sage, deleted stays red.
+
 ## 2026-12-10
 
 - **Sessions and Git read with less noise**: a Sessions history row is one card again, not three nested pills — the agent name, **恢复** and the WSL badge lose their boxes, while their 9–10px labels step up to 10–10.5px and the row gets 1px more padding. The four stat labels in the inspector (CONTEXT, CACHE HIT, EST. COST, LATENCY & LOOP) use 10.5px medium instead of 9.5px bold. In **Git**, each commit row is 48px instead of 44 with a wider gap between its two lines, the log list spaces rows by 2, and the `↑ local` / `merge` pills use 10px.

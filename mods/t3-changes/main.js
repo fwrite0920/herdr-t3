@@ -109,10 +109,10 @@ function shortIso(iso) {
 }
 
 function statusColorFor(status, t) {
-  if (status === "A") return t.ansi2;
+  if (status === "A") return t.accent || t.ansi2;
   if (status === "D" || status === "U") return t.ansi1;
   if (status === "R" || status === "C") return t.accent;
-  return t.blocked;
+  return t.muted;
 }
 
 function activeAgentTarget(spaceId) {
@@ -1263,9 +1263,9 @@ export default class Changes extends View {
       .when(!inTree, (e) => e.child(h_flex().flex_1().min_w(0).gap(5).items_center()
         .child(div().flex_none().max_w(170).truncate().text_size(11.5).font_medium().child(name))
         .when(Boolean(f.oldPath || parts.length > 0), (el) => el.child(div().flex_1().min_w(0).text_size(10.5).text_color(t.dim).truncate().child(f.oldPath ? `${f.oldPath} → ${f.path}` : parts.join("/"))))))
-      .when(Boolean(f.staged) && group === "all", (el) => el.child(div().px(4).py(0.5).rounded(4).bg(t.ansi2 + "22").text_size(9.5).font_bold().text_color(t.ansi2).child("S")))
+      .when(Boolean(f.staged) && group === "all", (el) => el.child(div().px(4).py(0.5).rounded(4).bg(t.accent + "22").text_size(9.5).font_bold().text_color(t.accent).child("S")))
       .when(Boolean(f.binary), (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child("bin")))
-      .when(!f.binary && f.add > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
+      .when(!f.binary && f.add > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.accent).child(`+${f.add}`)))
       .when(!f.binary && f.del > 0, (e) => e.child(div().flex_none().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)))
       .child(div().id(`hist-${group}-${f.path}`).size(19).flex_none().flex().items_center().justify_center().rounded(4).cursor_pointer()
         .hover((s) => s.bg(cardHover))
@@ -1529,7 +1529,7 @@ export default class Changes extends View {
     const scopeLabel = openFile
       ? (openFile.status === "U" ? "CONFLICT" : openFile.fresh ? "UNTRACKED" : this.openSection === "staged" || (openFile.staged && !openFile.unstaged) ? "STAGED" : "UNSTAGED")
       : "";
-    const scopeColor = scopeLabel === "CONFLICT" ? t.ansi1 : scopeLabel === "STAGED" ? t.ansi2 : scopeLabel === "UNTRACKED" ? t.accent : t.blocked;
+    const scopeColor = scopeLabel === "CONFLICT" ? t.ansi1 : scopeLabel === "STAGED" ? t.accent : scopeLabel === "UNTRACKED" ? t.accent : t.muted;
 
     return v_flex().flex_1().min_h(0)
       .when(this.listOpen, (el) => el.child(
@@ -1538,7 +1538,7 @@ export default class Changes extends View {
           .when(!hasOpen, (e) => e.flex_1().min_h(0))
           .child(v_flex().id("changes-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(1)
             .when(splitSections, (g) => g.child(
-              div().px(6).py(2).text_size(10).font_bold().text_color(t.ansi2).child(`STAGED (${stagedFiles.length})`)))
+              div().px(6).py(2).text_size(10).font_bold().text_color(t.accent).child(`STAGED (${stagedFiles.length})`)))
             .when(splitSections, (g) => g.children(stagedItems))
             .when(splitSections, (g) => g.child(
               div().px(6).pt(6).pb(2).text_size(10).font_bold().text_color(t.muted).child(`CHANGES (${unstagedFiles.length})`)))

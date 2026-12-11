@@ -2,6 +2,11 @@
 
 [English](CHANGELOG.md) · 中文
 
+## 2026-12-11
+
+- **Sessions 的 Inspector 收成一屏**：删掉 EST. COST，Cache 和 Latency 并成 Context 卡底下一行小字，Workspace 只留 Host、Git、CWD。Context 合成一张卡：已用比例和剩余轮数同一行，一根单色灰阶的堆叠条（System / Tools / Messages / Results，未用窗口就是轨道）、图例，以及只显示真实存在的数字——不再显示 tools/轮。agent 名和 Turn 也去掉了方框。
+- **Changes 的颜色更少**：修改文件和 UNSTAGED 徽章改为中性色；新增和已暂存保持 sage，删除保持红。
+
 ## 2026-12-10
 
 - **Sessions 和 Git 读起来更安静**：Sessions 的历史会话行重新是一张卡片，而不是三层嵌套的小盒子——agent 名、**恢复** 和 WSL 徽章去掉边框与底色，9–10px 的标签抬到 10–10.5px，行内边距加 1px。Inspector 里四个统计标题（CONTEXT、CACHE HIT、EST. COST、LATENCY & LOOP）由 9.5px 加粗改为 10.5px 中等。**Git** 的 commit 行从 44px 增高到 48px，两行之间加宽间距，日志列表行距改为 2，`↑ local` / `merge` 徽章用 10px。
